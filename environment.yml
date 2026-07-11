@@ -1,0 +1,5 @@
+name: battery-bidding-qlearning
+channels:
+  - conda-forge
+dependencies:
+  - r-base=4.4.3

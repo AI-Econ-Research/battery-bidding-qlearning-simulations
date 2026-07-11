@@ -1,0 +1,51 @@
+name: Experiment proposal
+description: Define a simulation comparison before changing formal configurations.
+title: "[Experiment]: "
+labels:
+  - experiment
+body:
+  - type: markdown
+    attributes:
+      value: Do not attach real inputs, outputs, checkpoints, logs, or private paths.
+  - type: textarea
+    id: question
+    attributes:
+      label: Economic question
+      description: State the mechanism and comparison in one or two paragraphs.
+    validations:
+      required: true
+  - type: input
+    id: baseline
+    attributes:
+      label: Baseline configuration
+      placeholder: configs/generated/example.R
+    validations:
+      required: true
+  - type: textarea
+    id: treatment
+    attributes:
+      label: Treatment and information change
+      description: Identify exactly what changes and what remains fixed.
+    validations:
+      required: true
+  - type: textarea
+    id: run_plan
+    attributes:
+      label: Run plan
+      description: List seeds, iteration budget, stopping rule, and compute plan.
+    validations:
+      required: true
+  - type: textarea
+    id: checks
+    attributes:
+      label: Required checks
+      description: State convergence, equivalence, robustness, and interpretation checks.
+    validations:
+      required: true
+  - type: checkboxes
+    id: boundary
+    attributes:
+      label: Public-repository boundary
+      options:
+        - label: This issue contains no restricted data, generated results, secrets, or machine-specific paths.
+          required: true

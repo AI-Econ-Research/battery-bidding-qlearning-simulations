@@ -23,8 +23,16 @@ preserves the model rule while avoiding repeated copies of the full Q arrays.
 
 ## Requirements
 
-- R 4.1 or newer
+- R 4.4.3 for the pinned research environment
 - Base R only; no additional packages are required
+- GNU Make for the unified development commands
+
+Create the pinned Conda environment when Conda is available:
+
+```bash
+conda env create --file environment.yml
+conda activate battery-bidding-qlearning
+```
 
 ## Quick start with synthetic data
 
@@ -43,7 +51,13 @@ written under `input/` and `outputs/` and are ignored by Git.
 The automated smoke test adds basic assertions:
 
 ```bash
-bash scripts/run_smoke_test.sh
+make smoke
+```
+
+Run every required repository check before a pull request:
+
+```bash
+make ci
 ```
 
 ## Full experiment grid
@@ -83,7 +97,18 @@ input/README.md            public input schema and data boundary
 scripts/                   shell entry points
 tests/smoke_test.R         executable assertions
 docs/MODEL_AND_CODE.md     model-to-code map and experiment design
+docs/RESEARCH_WORKFLOW.md  issue-to-run research workflow
+environment.yml            pinned cross-platform R environment
+Makefile                   unified setup, validation, and test commands
 ```
+
+## Collaboration
+
+Use the Experiment issue template to define comparisons before changing formal
+configurations. Submit code and configuration changes through a pull request and
+follow [`CONTRIBUTING.md`](CONTRIBUTING.md). The public repository records code,
+configuration, and qualitative reasoning; restricted inputs and generated
+research outputs remain in approved private storage.
 
 ## Reproducibility boundary
 
