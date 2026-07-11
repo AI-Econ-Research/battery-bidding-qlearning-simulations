@@ -1,0 +1,22 @@
+config <- modifyList(default_config(project_root), list(
+  run_id = "synthetic_smoke_test",
+  iterations = 5L,
+  summary_every = 5L,
+  check_every = 5L,
+  save_every = 100L,
+  plot_every = 100L,
+  milestone_iterations = integer(0),
+  early_stop = FALSE,
+  seed = 1L,
+  init_state = "half",
+  L_a = 2,
+  L_b = 2,
+  L_r = 2,
+  n_price = 4L,
+  info_mode = "current_level_heuristic",
+  lambda_learning = TRUE,
+  lambda_set = c(0, 3000),
+  counterfactual_mode = "monotone_signaware",
+  checkpoint_compress = TRUE,
+  plot_profit_ylim = NULL
+))

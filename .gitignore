@@ -1,0 +1,9 @@
+outputs/
+input/actions.csv
+input/benchmarks/*.csv
+*.rds
+*.RData
+*.Rhistory
+*.log
+*.tmp
+.DS_Store

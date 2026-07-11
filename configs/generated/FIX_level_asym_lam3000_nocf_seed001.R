@@ -1,0 +1,20 @@
+config <- modifyList(default_config(project_root), list(
+  run_id = "FIX_level_asym_lam3000_nocf_seed001",
+  iterations = 5000000L,
+  summary_every = 1000L,
+  check_every = 1000L,
+  save_every = 10000L,
+  plot_every = 50000L,
+  milestone_iterations = c(1500000L, 3000000L, 5000000L),
+  early_stop = TRUE,
+  min_iterations_before_stop = 1500000L,
+  convergence_tol = 0.0001,
+  convergence_patience = 50000L,
+  seed = 1L,
+  init_state = "asym",
+  info_mode = "current_level_heuristic",
+  lambda_learning = FALSE,
+  info_lambda = 3000,
+  counterfactual_mode = "none",
+  plot_profit_ylim = NULL
+))

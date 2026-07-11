@@ -1,0 +1,20 @@
+config <- modifyList(default_config(project_root), list(
+  run_id = "LL_action_half_lam0-15000_cf_seed001",
+  iterations = 5000000L,
+  summary_every = 1000L,
+  check_every = 1000L,
+  save_every = 10000L,
+  plot_every = 50000L,
+  milestone_iterations = c(1500000L, 3000000L, 5000000L),
+  early_stop = TRUE,
+  min_iterations_before_stop = 1500000L,
+  convergence_tol = 0.0001,
+  convergence_patience = 50000L,
+  seed = 1L,
+  init_state = "half",
+  info_mode = "prev_action_heuristic",
+  lambda_learning = TRUE,
+  lambda_set = c(0, 3000, 6000, 9000, 12000, 15000),
+  counterfactual_mode = "monotone_signaware",
+  plot_profit_ylim = NULL
+))
