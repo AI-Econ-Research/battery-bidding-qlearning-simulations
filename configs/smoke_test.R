@@ -1,5 +1,6 @@
 config <- modifyList(default_config(project_root), list(
   run_id = "synthetic_smoke_test",
+  delta = 1,
   iterations = 5L,
   summary_every = 5L,
   check_every = 5L,

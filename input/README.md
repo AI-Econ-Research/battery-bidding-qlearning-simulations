@@ -30,4 +30,8 @@ to `1`.
 
 `input/benchmarks/benchmark_lines_by_state.csv` is optional and is used for
 plot annotations only. It contains `init_state`, `PPC`, `Cournot`, and `Cartel`
-columns. Missing benchmark data do not alter Q-learning updates.
+columns, plus compatibility columns `terminal_rule` and `delta`. The current
+model accepts a row only when `terminal_rule` is `physical_cycle` and its
+`delta` equals the run configuration. This prevents legacy finite-day or
+discounted lines from appearing in new figures. Missing or incompatible
+benchmark data do not alter Q-learning updates.

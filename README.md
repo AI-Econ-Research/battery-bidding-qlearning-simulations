@@ -14,9 +14,16 @@ results are intentionally excluded.
 Each episode is a 24-hour day. Three storage agents choose charge, idle, or
 discharge actions. Their state includes hour, previous own action, previous
 price cluster, current inventory, information-weight index, and current action.
-After hour 24, the continuation state returns to the next day's initial state.
-The hourly discount factor is `0.9991585747`, so the implied daily factor is
-approximately `0.98`.
+Agents know that hour-24 physical inventory must equal the day's initial
+inventory. Their available actions are restricted before the terminal hour so
+the target remains reachable, and the closing hour's charging or discharging
+profit is included in the daily return. The discount factor is currently set to
+`delta = 1` for the requested undiscounted trial.
+
+An infeasible submission is penalized and clipped at the inventory boundary.
+Inventory follows the clipped physical movement, while the following state's
+previous-action information continues to report the submitted action. After a
+realized penalty, configured counterfactual updates still run for all agents.
 
 The counterfactual implementation updates only the affected Q cells. This
 preserves the model rule while avoiding repeated copies of the full Q arrays.
@@ -87,6 +94,13 @@ table only after reviewing the schema in [`input/README.md`](input/README.md).
 Do not resume checkpoints created under a different transition or discount
 specification.
 
+With `delta = 1` and day-end continuation back to hour 1, training is an
+undiscounted cyclic experiment rather than a contraction-mapping Q-learning
+problem. The code therefore disables tolerance-based early stopping and runs to
+the configured iteration limit. Numerical stabilization of `erreur` is not a
+proof that finite Q values exist; use a discount below one or an average-reward
+algorithm for a convergence-based formal specification.
+
 ## Repository layout
 
 ```text
@@ -95,7 +109,8 @@ configs/generated/         64 full experiment configurations
 configs/smoke_test.R       short synthetic verification run
 input/README.md            public input schema and data boundary
 scripts/                   shell entry points
-tests/smoke_test.R         executable assertions
+tests/model_semantics_test.R boundary and terminal-cycle assertions
+tests/smoke_test.R         end-to-end synthetic assertions
 docs/MODEL_AND_CODE.md     model-to-code map and experiment design
 docs/RESEARCH_WORKFLOW.md  issue-to-run research workflow
 environment.yml            pinned cross-platform R environment
