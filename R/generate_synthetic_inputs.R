@@ -61,6 +61,8 @@ write.table(
 
 benchmarks <- data.frame(
   init_state = c("empty", "half", "full", "asym"),
+  terminal_rule = "physical_cycle",
+  delta = 1,
   PPC = c(0, 10000, 20000, 12000),
   Cournot = c(1000, 11000, 21000, 13000),
   Cartel = c(2000, 12000, 22000, 14000),

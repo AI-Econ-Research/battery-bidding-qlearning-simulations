@@ -1,12 +1,12 @@
 # Revised fast Q-learning kernel for storage-market experiments.
 #
-# This is the annotated fastcf version. The economic logic is intentionally kept
-# identical to the verified formal-run code:
-#   - same state variables;
-#   - same action set and inventory transition;
-#   - same epsilon-style exploration probability exp(-temp * iter);
-#   - same Q update and optional counterfactual update;
-#   - same convergence and checkpoint rules.
+# This is the annotated fastcf version. It retains the original state and
+# epsilon-style exploration structure while making terminal feasibility,
+# boundary information, counterfactual ordering, and checkpoint compatibility
+# explicit.
+# Submitted actions remain the previous-action signal even when inventory is
+# boundary-clipped, realized penalties are followed by configured
+# counterfactual updates, and hour 24 physically returns inventory to its start.
 #
 # The main implementation change is computational: counterfactual updates return
 # only the Q-cell indices and new values that must be written, instead of copying
@@ -21,6 +21,8 @@
 # Base R only.
 
 options(scipen = 999)
+
+TRANSITION_SEMANTICS_VERSION <- 4L
 
 # Null-coalescing helper: use y only when x is NULL.
 `%||%` <- function(x, y) if (is.null(x)) y else x
@@ -92,6 +94,42 @@ level_index <- function(level, step, L) {
 zero_action_index <- function(n_actions, step) {
   idx <- which.min(abs(action_fractions(n_actions, step)))
   as.integer(idx[1L])
+}
+
+make_terminal_action_map <- function(spec_i, initial_level, H, fracs, tolerance = 1e-9) {
+  # The original learning rule may submit a boundary-violating action and then
+  # learn from its penalty. The terminal cycle is different: it is a known hard
+  # rule. This map removes actions that would make the initial inventory
+  # unreachable in the remaining hours. At hour H, only a physically feasible
+  # action that lands exactly on the initial inventory remains.
+  max_move <- max(abs(fracs))
+  levels <- (seq_len(level_count(spec_i$L, spec_i$step)) - 1L) * spec_i$step
+  out <- vector("list", H)
+  for (h in seq_len(H)) {
+    remaining <- H - h
+    out[[h]] <- vector("list", length(levels))
+    for (li in seq_along(levels)) {
+      raw_next <- levels[[li]] - fracs
+      physically_feasible <- raw_next >= -tolerance & raw_next <= spec_i$L + tolerance
+      if (h == H) {
+        allowed <- physically_feasible & abs(raw_next - initial_level) <= tolerance
+      } else {
+        clipped_next <- pmax(0, pmin(spec_i$L, raw_next))
+        allowed <- abs(clipped_next - initial_level) <= remaining * max_move + tolerance
+      }
+      out[[h]][[li]] <- as.integer(which(allowed))
+    }
+  }
+  out
+}
+
+terminal_actions_at <- function(action_map, h, level_idx) {
+  actions <- action_map[[h]][[level_idx]]
+  if (length(actions) == 0L) {
+    stop(sprintf("No action can satisfy the terminal inventory rule at hour %s and level index %s.",
+                 h, level_idx))
+  }
+  actions
 }
 
 agent_specs <- function(config, action_counts) {
@@ -204,8 +242,8 @@ lambda_values_from_config <- function(config) {
 make_q_array <- function(H, n_prev, n_price, n_levels, n_lambda, n_actions,
                          init = "random", terminal_mode = "zero") {
   # Q[h, previous_action, previous_price, current_level, lambda, action].
-  # The legacy H+1 layer remains zero; day-end updates now return directly to
-  # the next day's hour-1 initial state instead of using this terminal layer.
+  # The legacy H+1 layer remains zero. After the hour-H action physically closes
+  # inventory, continuation returns to the next day's hour-1 initial state.
   dims <- c(H + 1L, n_prev, n_price, n_levels, n_lambda, n_actions)
   if (identical(init, "zero")) {
     q <- array(0, dim = dims)
@@ -339,59 +377,137 @@ score_for_lambda <- function(q_values, lambda_value, agent_name, action_fracs,
 
 choose_action_fixed_lambda <- function(q_values, lambda_value, agent_name, action_fracs,
                                        prev_fracs, levels, specs, config, iter, h,
-                                       explore_prob = NULL) {
+                                       explore_prob = NULL, eligible_actions = NULL) {
   # With fixed lambda, the agent chooses among actions only.
   # Exploration probability follows the original exp(-temp * iter) schedule.
+  if (is.null(eligible_actions)) eligible_actions <- seq_along(q_values)
+  if (length(eligible_actions) == 0L) stop("eligible_actions cannot be empty.")
   score <- score_for_lambda(q_values, lambda_value, agent_name, action_fracs, prev_fracs, levels, specs, config, h)
-  optimal <- which.max(score)
+  optimal <- eligible_actions[[which.max(score[eligible_actions])]]
   selected <- optimal
   if (is.null(explore_prob)) explore_prob <- exp(-specs[[agent_name]]$temp * iter)
-  if (runif(1L) < explore_prob && length(q_values) > 1L) {
-    selected <- sample_excluding(length(q_values), optimal)
+  if (runif(1L) < explore_prob && length(eligible_actions) > 1L) {
+    optimal_position <- match(optimal, eligible_actions)
+    selected_position <- sample_excluding(length(eligible_actions), optimal_position)
+    selected <- eligible_actions[[selected_position]]
   }
   as.integer(selected)
 }
 
 choose_lambda_action_pair <- function(q_matrix_lambda_action, lambda_values, agent_name, action_fracs,
                                       prev_fracs, levels, specs, config, iter, h,
-                                      explore_prob = NULL) {
+                                      explore_prob = NULL, eligible_actions = NULL) {
   # In lambda-learning runs, hour 1 chooses a pair (lambda, action) from the
   # Cartesian product of lambda grid and action grid. Later hours keep the
   # chosen lambda and choose actions conditional on it.
   heuristic <- heuristic_z(agent_name, action_fracs, prev_fracs, levels, specs, config, h)
   score_mat <- q_matrix_lambda_action + outer(lambda_values, heuristic)
   score_vec <- as.vector(t(score_mat))
-  optimal_vec <- which.max(score_vec)
+  n_actions <- ncol(score_mat)
+  if (is.null(eligible_actions)) eligible_actions <- seq_len(n_actions)
+  if (length(eligible_actions) == 0L) stop("eligible_actions cannot be empty.")
+  lambda_offsets <- (seq_along(lambda_values) - 1L) * n_actions
+  eligible_pairs <- as.integer(
+    rep(lambda_offsets, each = length(eligible_actions)) +
+      rep(eligible_actions, times = length(lambda_values))
+  )
+  optimal_vec <- eligible_pairs[[which.max(score_vec[eligible_pairs])]]
   selected_vec <- optimal_vec
   if (is.null(explore_prob)) explore_prob <- exp(-specs[[agent_name]]$temp * iter)
-  if (runif(1L) < explore_prob && length(score_vec) > 1L) {
-    selected_vec <- sample_excluding(length(score_vec), optimal_vec)
+  if (runif(1L) < explore_prob && length(eligible_pairs) > 1L) {
+    optimal_position <- match(optimal_vec, eligible_pairs)
+    selected_position <- sample_excluding(length(eligible_pairs), optimal_position)
+    selected_vec <- eligible_pairs[[selected_position]]
   }
-  n_actions <- ncol(score_mat)
   li <- ((selected_vec - 1L) %/% n_actions) + 1L
   ai <- ((selected_vec - 1L) %% n_actions) + 1L
   c(lambda_idx = as.integer(li), action_idx = as.integer(ai))
 }
 
 update_level <- function(level, action_idx, step, L) {
-  # Inventory transition. A positive action discharges, so the stored level
-  # falls. A violation clips the level to the physical boundary and is later
-  # penalized in Q.
-  frac <- (action_idx - 1) * step - 1
-  new_level <- level - frac
+  # `submitted_frac` determines the current market outcome. If it is
+  # infeasible, inventory is clipped and the Q cell for the submitted action is
+  # penalized. Inventory follows `executed_frac`, while the next period's action
+  # information continues to report the submitted action without relabeling it.
+  submitted_frac <- (action_idx - 1) * step - 1
+  raw_level <- level - submitted_frac
+  new_level <- raw_level
   violation <- 0L
   if (new_level > L) {
     new_level <- L; violation <- 1L
   } else if (new_level < 0) {
     new_level <- 0; violation <- -1L
   }
-  list(level = new_level, index = level_index(new_level, step, L), violation = violation)
+  executed_frac <- level - new_level
+  # Map the clipped physical movement back to the action grid used in output.
+  n_actions <- as.integer(round(2 / step)) + 1L
+  executed_action_idx <- as.integer(round((executed_frac + 1) / step)) + 1L
+  executed_action_idx <- max(1L, min(n_actions, executed_action_idx))
+  list(
+    level = new_level,
+    index = level_index(new_level, step, L),
+    violation = violation,
+    raw_level = raw_level,
+    submitted_action_idx = as.integer(action_idx),
+    submitted_frac = submitted_frac,
+    executed_frac = executed_frac,
+    executed_action_idx = executed_action_idx
+  )
+}
+
+continuation_value <- function(q_agent, h, H, next_prev_action, next_price_idx,
+                               next_level_idx, lambda_idx, reset_prev_action,
+                               reset_price_idx, reset_level_idx,
+                               next_actions = NULL, reset_actions = NULL) {
+  # Within the day, the continuation state contains the submitted previous
+  # action, including a penalized boundary violation. After hour H, it returns
+  # to the next day's initial state and endogenous lambda may be selected again.
+  if (is.null(next_actions)) next_actions <- seq_len(dim(q_agent)[[6L]])
+  if (is.null(reset_actions)) reset_actions <- seq_len(dim(q_agent)[[6L]])
+  if (h == H) {
+    return(max(q_agent[
+      1L, reset_prev_action, reset_price_idx, reset_level_idx, , reset_actions
+    ]))
+  }
+  max(q_agent[
+    h + 1L, next_prev_action, next_price_idx, next_level_idx,
+    lambda_idx, next_actions
+  ])
+}
+
+advance_observed_state <- function(st, updates, next_price_idx, h, H, day_start,
+                                   tolerance = 1e-9) {
+  # This is the checked reference transition used by evaluation and tests; the
+  # training hot loop inlines the same assignments for speed.
+  # The post-hour-24 next state is exactly the full initial state, including
+  # idle previous actions, zero previous-action signals, price, and inventory.
+  if (h == H) {
+    terminal_gap <- max(vapply(
+      c("a", "b", "r"),
+      function(nm) abs(updates[[nm]]$level - day_start$levels[[nm]]),
+      numeric(1L)
+    ))
+    if (terminal_gap > tolerance) {
+      stop(sprintf("Hour-%s inventory does not return to its initial level (max gap %.12g).",
+                   H, terminal_gap))
+    }
+    return(day_start)
+  }
+  for (nm in c("a", "b", "r")) {
+    st$levels[[nm]] <- updates[[nm]]$level
+    st$level_idx[[nm]] <- updates[[nm]]$index
+    st$prev_actions[[nm]] <- updates[[nm]]$submitted_action_idx
+    st$prev_fracs[[nm]] <- updates[[nm]]$submitted_frac
+  }
+  st$price_idx <- next_price_idx
+  st
 }
 
 counterfactual_updates <- function(q_agent, strides, h, prev_action, old_price_idx, next_price_idx,
                                    level_idx, lambda_idx, current_level, chosen_action,
                                    actual_price, specs_i, alpha, delta, config, fracs,
-                                   H, reset_prev_action, reset_price_idx, reset_level_idx) {
+                                   H, reset_prev_action, reset_price_idx, reset_level_idx,
+                                   eligible_actions, terminal_action_map, reset_actions) {
   # Compute optional counterfactual updates for one agent at one hour.
   #
   # Important equivalence point:
@@ -408,8 +524,7 @@ counterfactual_updates <- function(q_agent, strides, h, prev_action, old_price_i
   mode <- config$counterfactual_mode %||% "none"
   if (identical(mode, "none")) return(list(idx = numeric(0), value = numeric(0)))
 
-  actions <- seq_len(specs_i$n_actions)
-  candidates <- actions[actions != chosen_action]
+  candidates <- eligible_actions[eligible_actions != chosen_action]
   if (length(candidates) == 0L) return(list(idx = numeric(0), value = numeric(0)))
 
   chosen_frac <- fracs[[chosen_action]]
@@ -460,12 +575,16 @@ counterfactual_updates <- function(q_agent, strides, h, prev_action, old_price_i
     a2 <- ok_actions[[k]]
     current_idx <- q_index6(h, prev_action, old_price_idx, level_idx, lambda_idx, a2, strides)
     if (h == H) {
-      # A completed 24-hour day returns to the next day's initial state.
-      # All lambda choices are available again at hour 1.
-      future <- max(q_agent[1L, reset_prev_action, reset_price_idx, reset_level_idx, , ])
+      future <- max(q_agent[
+        1L, reset_prev_action, reset_price_idx, reset_level_idx, , reset_actions
+      ])
     } else {
+      future_actions <- terminal_actions_at(
+        terminal_action_map, h + 1L, next_level_idx[[k]]
+      )
       future_idx <- q_index6(
-        h + 1L, a2, next_price_idx, next_level_idx[[k]], lambda_idx, actions, strides
+        h + 1L, a2, next_price_idx, next_level_idx[[k]], lambda_idx,
+        future_actions, strides
       )
       future <- max(q_agent[future_idx])
     }
@@ -527,13 +646,17 @@ simulate_policy_fast <- function(q_tables, market, config, lambda_values) {
   # iter = Inf removes exploration while keeping the same action scoring code.
   specs <- agent_specs(config, market$action_counts)
   st <- initial_state(specs, market, config)
+  day_start <- st
   H <- market$H
   gains <- c(a = 0, b = 0, r = 0)
   welfare <- 0
   action_idx_path <- matrix(NA_integer_, nrow = H, ncol = 3L, dimnames = list(NULL, c("a", "b", "r")))
   action_frac_path <- matrix(NA_real_, nrow = H, ncol = 3L, dimnames = list(NULL, c("a", "b", "r")))
+  executed_action_idx_path <- matrix(NA_integer_, nrow = H, ncol = 3L, dimnames = list(NULL, c("a", "b", "r")))
+  executed_action_frac_path <- matrix(NA_real_, nrow = H, ncol = 3L, dimnames = list(NULL, c("a", "b", "r")))
   levels_before <- matrix(NA_real_, nrow = H, ncol = 3L, dimnames = list(NULL, c("a", "b", "r")))
-  levels_after <- matrix(NA_real_, nrow = H, ncol = 3L, dimnames = list(NULL, c("a", "b", "r")))
+  levels_post_action <- matrix(NA_real_, nrow = H, ncol = 3L, dimnames = list(NULL, c("a", "b", "r")))
+  levels_next_state <- matrix(NA_real_, nrow = H, ncol = 3L, dimnames = list(NULL, c("a", "b", "r")))
   prices <- numeric(H)
   profits <- matrix(NA_real_, nrow = H, ncol = 3L, dimnames = list(NULL, c("a", "b", "r")))
   violations_table <- matrix(0L, nrow = H, ncol = 3L, dimnames = list(NULL, c("a", "b", "r")))
@@ -545,23 +668,36 @@ simulate_policy_fast <- function(q_tables, market, config, lambda_values) {
     b = action_fractions(specs$b$n_actions, specs$b$step),
     r = action_fractions(specs$r$n_actions, specs$r$step)
   )
+  terminal_maps <- list(
+    a = make_terminal_action_map(specs$a, day_start$levels$a, H, action_fracs$a),
+    b = make_terminal_action_map(specs$b, day_start$levels$b, H, action_fracs$b),
+    r = make_terminal_action_map(specs$r, day_start$levels$r, H, action_fracs$r)
+  )
 
   for (h in seq_len(H)) {
     chosen <- integer(3L); names(chosen) <- c("a", "b", "r")
     for (nm in c("a", "b", "r")) {
+      eligible_actions <- terminal_actions_at(terminal_maps[[nm]], h, st$level_idx[[nm]])
       if (isTRUE(config$lambda_learning) && h == 1L) {
         # At hour 1, lambda-learning agents select both lambda and action.
         qmat <- q_tables[[nm]][h, st$prev_actions[[nm]], st$price_idx, st$level_idx[[nm]], , , drop = FALSE]
         qmat <- matrix(qmat, nrow = length(lambda_values), byrow = FALSE)
-        pair <- choose_lambda_action_pair(qmat, lambda_values, nm, action_fracs[[nm]], st$prev_fracs, st$levels, specs, config, iter = Inf, h = h)
+        pair <- choose_lambda_action_pair(
+          qmat, lambda_values, nm, action_fracs[[nm]], st$prev_fracs,
+          st$levels, specs, config, iter = Inf, h = h,
+          eligible_actions = eligible_actions
+        )
         lambda_idx[[nm]] <- pair[["lambda_idx"]]
         lambda_values_chosen[[nm]] <- lambda_values[[lambda_idx[[nm]]]]
         chosen[[nm]] <- pair[["action_idx"]]
       } else {
         # At later hours, lambda is fixed for the day and only action is chosen.
         qv <- q_tables[[nm]][h, st$prev_actions[[nm]], st$price_idx, st$level_idx[[nm]], lambda_idx[[nm]], ]
-        chosen[[nm]] <- choose_action_fixed_lambda(qv, lambda_values_chosen[[nm]], nm, action_fracs[[nm]],
-                                                   st$prev_fracs, st$levels, specs, config, iter = Inf, h = h)
+        chosen[[nm]] <- choose_action_fixed_lambda(
+          qv, lambda_values_chosen[[nm]], nm, action_fracs[[nm]],
+          st$prev_fracs, st$levels, specs, config, iter = Inf, h = h,
+          eligible_actions = eligible_actions
+        )
       }
     }
     action_idx_path[h, ] <- chosen
@@ -580,17 +716,17 @@ simulate_policy_fast <- function(q_tables, market, config, lambda_values) {
     price_new_idx <- arr$price_index[h, chosen[["a"]], chosen[["b"]], chosen[["r"]]]
     welfare <- welfare + arr$welfare[h, chosen[["a"]], chosen[["b"]], chosen[["r"]]]
 
+    updates <- list()
     for (nm in c("a", "b", "r")) {
-      upd <- update_level(st$levels[[nm]], chosen[[nm]], specs[[nm]]$step, specs[[nm]]$L)
-      if (upd$violation != 0L) prof[[nm]] <- 0
-      violations_table[h, nm] <- upd$violation
-      st$levels[[nm]] <- upd$level
-      st$level_idx[[nm]] <- upd$index
-      levels_after[h, nm] <- upd$level
-      st$prev_fracs[[nm]] <- action_fracs[[nm]][[chosen[[nm]]]]
-      st$prev_actions[[nm]] <- chosen[[nm]]
+      updates[[nm]] <- update_level(st$levels[[nm]], chosen[[nm]], specs[[nm]]$step, specs[[nm]]$L)
+      if (updates[[nm]]$violation != 0L) prof[[nm]] <- 0
+      violations_table[h, nm] <- updates[[nm]]$violation
+      executed_action_idx_path[h, nm] <- updates[[nm]]$executed_action_idx
+      executed_action_frac_path[h, nm] <- updates[[nm]]$executed_frac
+      levels_post_action[h, nm] <- updates[[nm]]$level
     }
-    st$price_idx <- price_new_idx
+    st <- advance_observed_state(st, updates, price_new_idx, h, H, day_start)
+    for (nm in c("a", "b", "r")) levels_next_state[h, nm] <- st$levels[[nm]]
     gains <- gains + prof
     prices[h] <- price_realized
     profits[h, ] <- prof
@@ -603,8 +739,19 @@ simulate_policy_fast <- function(q_tables, market, config, lambda_values) {
     action_label_A = action_label_from_frac(action_frac_path[, "a"]),
     action_label_B = action_label_from_frac(action_frac_path[, "b"]),
     action_label_R = action_label_from_frac(action_frac_path[, "r"]),
+    executed_action_idx_A = executed_action_idx_path[, "a"],
+    executed_action_idx_B = executed_action_idx_path[, "b"],
+    executed_action_idx_R = executed_action_idx_path[, "r"],
+    executed_action_frac_A = executed_action_frac_path[, "a"],
+    executed_action_frac_B = executed_action_frac_path[, "b"],
+    executed_action_frac_R = executed_action_frac_path[, "r"],
+    executed_action_label_A = action_label_from_frac(executed_action_frac_path[, "a"]),
+    executed_action_label_B = action_label_from_frac(executed_action_frac_path[, "b"]),
+    executed_action_label_R = action_label_from_frac(executed_action_frac_path[, "r"]),
     level_A_before = levels_before[, "a"], level_B_before = levels_before[, "b"], level_R_before = levels_before[, "r"],
-    level_A_after = levels_after[, "a"], level_B_after = levels_after[, "b"], level_R_after = levels_after[, "r"],
+    level_A_after = levels_post_action[, "a"], level_B_after = levels_post_action[, "b"], level_R_after = levels_post_action[, "r"],
+    level_A_next_state = levels_next_state[, "a"], level_B_next_state = levels_next_state[, "b"],
+    level_R_next_state = levels_next_state[, "r"],
     price = prices,
     profit_A = profits[, "a"], profit_B = profits[, "b"], profit_R = profits[, "r"],
     total_profit = rowSums(profits),
@@ -613,7 +760,8 @@ simulate_policy_fast <- function(q_tables, market, config, lambda_values) {
   )
 
   list(gains = gains, total_profit = sum(gains), welfare = welfare,
-       hourly_policy = hourly, lambda_values = lambda_values_chosen)
+       hourly_policy = hourly, lambda_values = lambda_values_chosen,
+       day_start_state = day_start, final_next_state = st)
 }
 
 read_benchmark_lines <- function(config) {
@@ -624,8 +772,15 @@ read_benchmark_lines <- function(config) {
   out <- c(PPC = NA_real_, Cournot = NA_real_, Cartel = NA_real_)
   if (!file.exists(file)) return(out)
   x <- tryCatch(read.csv(file, stringsAsFactors = FALSE), error = function(e) NULL)
-  if (is.null(x) || !("init_state" %in% names(x))) return(out)
-  row <- x[x$init_state == init_state, , drop = FALSE]
+  required <- c("init_state", "terminal_rule", "delta")
+  if (is.null(x) || !all(required %in% names(x))) return(out)
+  row_delta <- suppressWarnings(as.numeric(x$delta))
+  row <- x[
+    x$init_state == init_state &
+      x$terminal_rule == "physical_cycle" &
+      is.finite(row_delta) & abs(row_delta - as.numeric(config$delta %||% 1)) <= 1e-12,
+    , drop = FALSE
+  ]
   if (nrow(row) == 0L) return(out)
   get_num <- function(nm) {
     if (!(nm %in% names(row))) return(NA_real_)
@@ -736,9 +891,9 @@ write_latest_outputs <- function(result_state, suffix = "latest") {
                        file.path(out$figures, paste0(run_id, "_action_path_", suffix, ".png")),
                        paste0(run_id, " action path"), "Action fraction", ylim = c(-1, 1))
     Lmax <- max(config$L_a, config$L_b, config$L_r)
-    plot_hourly_matrix(sim$hourly_policy, c("level_A_after", "level_B_after", "level_R_after"),
+    plot_hourly_matrix(sim$hourly_policy, c("level_A_next_state", "level_B_next_state", "level_R_next_state"),
                        file.path(out$figures, paste0(run_id, "_level_path_", suffix, ".png")),
-                       paste0(run_id, " level path"), "Level", ylim = c(0, Lmax))
+                       paste0(run_id, " next-state level path"), "Next-state level", ylim = c(0, Lmax))
     plot_path_base(sim$hourly_policy$hour, sim$hourly_policy$price,
                    file.path(out$figures, paste0(run_id, "_price_path_", suffix, ".png")),
                    paste0(run_id, " price path"), "Price")
@@ -826,14 +981,15 @@ setup_output_dirs <- function(config) {
 
 run_learning_fast <- function(config) {
   # Main training entry point. It creates the market arrays and Q tables, then
-  # runs repeated daily episodes. Each episode resets physical state according
-  # to init_state, but Q tables persist and learn across episodes.
+  # runs repeated daily episodes. Every episode starts and physically ends at
+  # init_state, while Q tables persist and learn across episodes.
   set.seed(config$seed %||% 1L)
   config$lambda_learning <- parse_bool(config$lambda_learning %||% FALSE)
   config$resume <- parse_bool(config$resume %||% FALSE)
-  delta <- as.numeric(config$delta %||% 0.9991585747)
-  if (length(delta) != 1L || !is.finite(delta) || delta < 0 || delta >= 1) {
-    stop("config$delta must be one finite number in [0, 1).")
+  config$transition_semantics_version <- TRANSITION_SEMANTICS_VERSION
+  delta <- as.numeric(config$delta %||% 1)
+  if (length(delta) != 1L || !is.finite(delta) || delta < 0 || delta > 1) {
+    stop("config$delta must be one finite number in [0, 1].")
   }
   config$delta <- delta
   lambda_values <- lambda_values_from_config(config)
@@ -862,6 +1018,13 @@ run_learning_fast <- function(config) {
   # 2) After the milestone, early stopping is allowed only if erreur remains below
   #    convergence_tol for convergence_patience consecutive iterations.
   early_stop <- parse_bool(config$early_stop %||% FALSE)
+  if (isTRUE(all.equal(delta, 1)) && early_stop) {
+    early_stop <- FALSE
+    warning(
+      "early_stop is disabled when delta = 1 because the cyclic Bellman operator is not a contraction.",
+      call. = FALSE
+    )
+  }
   convergence_tol <- as.numeric(config$convergence_tol %||% (config$tolerance %||% 0))
   min_iterations_before_stop <- as.integer(config$min_iterations_before_stop %||% 1500000L)
   convergence_patience <- as.integer(config$convergence_patience %||% 0L)
@@ -880,6 +1043,24 @@ run_learning_fast <- function(config) {
     a = action_fractions(specs$a$n_actions, specs$a$step),
     b = action_fractions(specs$b$n_actions, specs$b$step),
     r = action_fractions(specs$r$n_actions, specs$r$step)
+  )
+
+  episode_start_state <- initial_state(specs, market, config)
+  terminal_maps <- list(
+    a = make_terminal_action_map(
+      specs$a, episode_start_state$levels$a, market$H, action_fracs$a
+    ),
+    b = make_terminal_action_map(
+      specs$b, episode_start_state$levels$b, market$H, action_fracs$b
+    ),
+    r = make_terminal_action_map(
+      specs$r, episode_start_state$levels$r, market$H, action_fracs$r
+    )
+  )
+  reset_actions <- list(
+    a = terminal_actions_at(terminal_maps$a, 1L, episode_start_state$level_idx[["a"]]),
+    b = terminal_actions_at(terminal_maps$b, 1L, episode_start_state$level_idx[["b"]]),
+    r = terminal_actions_at(terminal_maps$r, 1L, episode_start_state$level_idx[["r"]])
   )
 
   summary <- data.frame(
@@ -903,6 +1084,21 @@ run_learning_fast <- function(config) {
     # Resume restores Q tables, diagnostics, lambda counters, and random seed.
     # This makes interrupted long runs continue from the exact same state.
     ck <- readRDS(latest_ckpt)
+    checkpoint_version <- as.integer(ck$config$transition_semantics_version %||% 1L)
+    if (!identical(checkpoint_version, TRANSITION_SEMANTICS_VERSION)) {
+      stop(sprintf(
+        paste0("Checkpoint transition semantics version %s is incompatible with version %s. ",
+               "Start a fresh run because previous-action or terminal-cycle rules changed."),
+        checkpoint_version, TRANSITION_SEMANTICS_VERSION
+      ))
+    }
+    checkpoint_delta <- as.numeric(ck$config$delta %||% NA_real_)
+    if (length(checkpoint_delta) != 1L || !isTRUE(all.equal(checkpoint_delta, delta))) {
+      stop(sprintf(
+        "Checkpoint delta %s is incompatible with requested delta %s. Start a fresh run.",
+        checkpoint_delta, delta
+      ))
+    }
     q <- ck$q; q_memory <- ck$q_memory; summary <- ck$summary
     lambda_share_over_time <- ck$lambda_share_over_time
     lambda_counts_total_by_agent <- ck$lambda_counts_total_by_agent
@@ -920,7 +1116,7 @@ run_learning_fast <- function(config) {
 
   for (iter in seq(from = start_iter, to = compteur_lim)) {
     # One iteration is one 24-hour daily episode.
-    st <- initial_state(specs, market, config)
+    st <- episode_start_state
     day_start <- st
     lambda_idx <- c(a = 1L, b = 1L, r = 1L)
     lambda_chosen <- c(a = lambda_values[[1L]], b = lambda_values[[1L]], r = lambda_values[[1L]])
@@ -932,22 +1128,31 @@ run_learning_fast <- function(config) {
 
     for (h in seq_len(market$H)) {
       chosen <- integer(3L); names(chosen) <- c("a", "b", "r")
+      eligible_by_agent <- list()
 
       for (nm in c("a", "b", "r")) {
         # Step 1: choose action, and possibly choose lambda at hour 1.
+        eligible_by_agent[[nm]] <- terminal_actions_at(
+          terminal_maps[[nm]], h, st$level_idx[[nm]]
+        )
         if (isTRUE(config$lambda_learning) && h == 1L) {
           qmat <- q[[nm]][h, st$prev_actions[[nm]], st$price_idx, st$level_idx[[nm]], , , drop = FALSE]
           qmat <- matrix(qmat, nrow = length(lambda_values), byrow = FALSE)
-          pair <- choose_lambda_action_pair(qmat, lambda_values, nm, action_fracs[[nm]], st$prev_fracs,
-                                            st$levels, specs, config, iter, h, explore_prob[[nm]])
+          pair <- choose_lambda_action_pair(
+            qmat, lambda_values, nm, action_fracs[[nm]], st$prev_fracs,
+            st$levels, specs, config, iter, h, explore_prob[[nm]],
+            eligible_actions = eligible_by_agent[[nm]]
+          )
           lambda_idx[[nm]] <- pair[["lambda_idx"]]
           lambda_chosen[[nm]] <- lambda_values[[lambda_idx[[nm]]]]
           chosen[[nm]] <- pair[["action_idx"]]
         } else {
           qv <- q[[nm]][h, st$prev_actions[[nm]], st$price_idx, st$level_idx[[nm]], lambda_idx[[nm]], ]
-          chosen[[nm]] <- choose_action_fixed_lambda(qv, lambda_chosen[[nm]], nm, action_fracs[[nm]],
-                                                     st$prev_fracs, st$levels, specs, config, iter, h,
-                                                     explore_prob[[nm]])
+          chosen[[nm]] <- choose_action_fixed_lambda(
+            qv, lambda_chosen[[nm]], nm, action_fracs[[nm]],
+            st$prev_fracs, st$levels, specs, config, iter, h,
+            explore_prob[[nm]], eligible_actions = eligible_by_agent[[nm]]
+          )
         }
       }
 
@@ -981,18 +1186,33 @@ run_learning_fast <- function(config) {
         upd[[nm]] <- update_level(st$levels[[nm]], chosen[[nm]], specs[[nm]]$step, specs[[nm]]$L)
         violations[[nm]] <- upd[[nm]]$violation
       }
-
+      if (h == market$H) {
+        terminal_gap <- max(vapply(
+          c("a", "b", "r"),
+          function(nm) abs(upd[[nm]]$level - day_start$levels[[nm]]),
+          numeric(1L)
+        ))
+        if (terminal_gap > 1e-9) {
+          stop(sprintf("Hour-%s inventory closure failed (max gap %.12g).",
+                       market$H, terminal_gap))
+        }
+      }
       for (nm in c("a", "b", "r")) {
         # Step 4: standard Q update for the realized action.
         if (h == market$H) {
-          # The state after hour 24 is the same as the next day's initial state.
-          # At hour 1, endogenous-lambda runs may choose any lambda again.
+          # The complete day-end continuation state is the next day's start.
           future <- max(q[[nm]][
             1L, day_start$prev_actions[[nm]], day_start$price_idx,
-            day_start$level_idx[[nm]], ,
+            day_start$level_idx[[nm]], , reset_actions[[nm]]
           ])
         } else {
-          future <- max(q[[nm]][h + 1L, chosen[[nm]], price_new_idx, upd[[nm]]$index, lambda_idx[[nm]], ])
+          next_actions <- terminal_actions_at(
+            terminal_maps[[nm]], h + 1L, upd[[nm]]$index
+          )
+          future <- max(q[[nm]][
+            h + 1L, chosen[[nm]], price_new_idx,
+            upd[[nm]]$index, lambda_idx[[nm]], next_actions
+          ])
         }
         cell_idx <- q_index6(
           h, old_prev_actions[[nm]], old_price_idx, old_level_idx[[nm]],
@@ -1003,29 +1223,34 @@ run_learning_fast <- function(config) {
         if (violations[[nm]] != 0L) new_q <- specs[[nm]]$penalty
         q[[nm]][[cell_idx]] <- new_q
 
-        if (all(violations == 0L) || identical(config$counterfactual_mode %||% "none", "penalty_only")) {
-          # Step 5: optional counterfactual update. The helper returns only the
-          # cells that should change, then this line writes those values in one
-          # small indexed assignment.
-          cf <- counterfactual_updates(
-            q[[nm]], q_strides[[nm]], h, old_prev_actions[[nm]], old_price_idx, price_new_idx,
-            old_level_idx[[nm]], lambda_idx[[nm]], old_level[[nm]], chosen[[nm]],
-            price_realized, specs[[nm]], specs[[nm]]$alpha, delta, config, action_fracs[[nm]],
-            market$H, day_start$prev_actions[[nm]], day_start$price_idx,
-            day_start$level_idx[[nm]]
-          )
-          if (length(cf$idx) > 0L) q[[nm]][cf$idx] <- cf$value
-        }
+        # Step 5: optional counterfactual update. It runs after the realized Q
+        # cell has received either its ordinary update or its boundary penalty.
+        # A violation by any agent does not suppress another agent's inference.
+        cf <- counterfactual_updates(
+          q[[nm]], q_strides[[nm]], h, old_prev_actions[[nm]], old_price_idx, price_new_idx,
+          old_level_idx[[nm]], lambda_idx[[nm]], old_level[[nm]], chosen[[nm]],
+          price_realized, specs[[nm]], specs[[nm]]$alpha, delta, config, action_fracs[[nm]],
+          market$H, day_start$prev_actions[[nm]], day_start$price_idx,
+          day_start$level_idx[[nm]], eligible_by_agent[[nm]],
+          terminal_maps[[nm]], reset_actions[[nm]]
+        )
+        if (length(cf$idx) > 0L) q[[nm]][cf$idx] <- cf$value
       }
 
-      for (nm in c("a", "b", "r")) {
-        # Step 6: advance the observed state used by the next hour.
-        st$levels[[nm]] <- upd[[nm]]$level
-        st$level_idx[[nm]] <- upd[[nm]]$index
-        st$prev_actions[[nm]] <- chosen[[nm]]
-        st$prev_fracs[[nm]] <- action_fracs[[nm]][[chosen[[nm]]]]
+      # Step 6: advance with physically executed actions. This branch is
+      # intentionally inlined in the hot loop; advance_observed_state() is the
+      # checked reference implementation used by greedy evaluation and tests.
+      if (h == market$H) {
+        st <- day_start
+      } else {
+        for (nm in c("a", "b", "r")) {
+          st$levels[[nm]] <- upd[[nm]]$level
+          st$level_idx[[nm]] <- upd[[nm]]$index
+          st$prev_actions[[nm]] <- chosen[[nm]]
+          st$prev_fracs[[nm]] <- action_fracs[[nm]][[chosen[[nm]]]]
+        }
+        st$price_idx <- price_new_idx
       }
-      st$price_idx <- price_new_idx
     }
 
     if (iter %% check_every == 0L) {
@@ -1185,7 +1410,7 @@ default_config <- function(root = ".") {
     step_a = 1 / 4, step_b = 1 / 4, step_r = 1 / 4,
     penalization_a = -10000000, penalization_b = -10000000, penalization_r = -10000000,
     alpha_a = 0.65, alpha_b = 0.65, alpha_r = 0.65,
-    delta = 0.9991585747,
+    delta = 1,
     checkpoint_compress = FALSE,
     temp_a = 0.000005, temp_b = 0.000005, temp_r = 0.000005,
     terminal_mode = "zero",
