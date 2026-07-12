@@ -1,22 +1,15 @@
-# Generate planned config files for fixed-lambda tests and info_lambda-learning.
-# The generated config files are plain R scripts. Each one creates a `config`
-# object by modifying default_config(project_root), so a formal run is fully
-# reproducible from its config file.
-# Usage from project root:
-#   Rscript R/make_configs.R
-# Or from RStudio:
-#   source("R/make_configs.R")
+# Generate the 66 fixed-lambda formal experiments.
+# Design:
+#   2 learning rules (no CF / monotone sign-aware CF)
+# x 3 initial inventories (empty / half / full)
+# x [1 common lambda=0 baseline + 2 information modes x 5 positive lambdas]
+# = 66 non-duplicated configurations.
 
 options(scipen = 999)
 
 find_project_root <- function() {
   wd <- normalizePath(getwd(), mustWork = TRUE)
-  candidates <- unique(c(
-    wd,
-    dirname(wd),
-    file.path(wd, ".."),
-    file.path(wd, "..", "..")
-  ))
+  candidates <- unique(c(wd, dirname(wd), file.path(wd, ".."), file.path(wd, "..", "..")))
   candidates <- normalizePath(candidates, mustWork = FALSE)
   for (cand in candidates) {
     if (file.exists(file.path(cand, "R", "fast_qlearning_core_revised.R")) &&
@@ -25,73 +18,100 @@ find_project_root <- function() {
     }
   }
   if (basename(wd) == "R") return(dirname(wd))
-  stop("Cannot locate project root. Please set working directory to the project root or the R folder.")
+  stop("Cannot locate project root.")
 }
 
 root <- find_project_root()
-cat("Project root:", root, "\n")
 source(file.path(root, "R", "fast_qlearning_core_revised.R"))
-
 config_dir <- file.path(root, "configs", "generated")
 dir.create(config_dir, recursive = TRUE, showWarnings = FALSE)
+unlink(list.files(config_dir, pattern = "[.]R$", full.names = TRUE))
 
-lambda_grid <- c(0, 3000, 6000, 9000, 12000, 15000)
-init_states <- c("empty", "half", "full", "asym")
-info_modes <- c(level = "current_level_heuristic", action = "prev_action_heuristic")
+positive_lambdas <- c(3000, 6000, 9000, 12000, 15000)
+init_states <- c("empty", "half", "full")
+info_modes <- c(action = "prev_action_heuristic", level = "current_level_heuristic")
+cf_modes <- c(nocf = "none", cf = "monotone_signaware")
 
-write_config <- function(path, run_id, info_mode, init_state, info_lambda = 0,
-                         lambda_learning = FALSE, counterfactual_mode = "none",
-                         iterations = 5000000L, seed = 1L) {
-  # In fixed-lambda runs, lambda is a scalar parameter. In lambda-learning runs,
-  # the lambda grid is part of the Q state/action choice at hour 1.
-  lambda_line <- if (lambda_learning) {
-    "lambda_learning = TRUE,\n  lambda_set = c(0, 3000, 6000, 9000, 12000, 15000),"
-  } else {
-    sprintf("lambda_learning = FALSE,\n  info_lambda = %s,", info_lambda)
-  }
+write_config <- function(path, run_id, info_mode, init_state, info_lambda,
+                         counterfactual_mode, iterations = 1500000L, seed = 1L) {
   txt <- sprintf('config <- modifyList(default_config(project_root), list(
   run_id = "%s",
   delta = 1,
   iterations = %dL,
-  summary_every = 1000L,
-  check_every = 1000L,
+  summary_every = 10000L,
+  check_every = 10000L,
   save_every = 10000L,
-  plot_every = 50000L,
-  milestone_iterations = c(1500000L, 3000000L, 5000000L),
+  plot_every = 10000L,
+  milestone_iterations = integer(0),
   early_stop = FALSE,
-  min_iterations_before_stop = 1500000L,
-  convergence_tol = 0.0001,
-  convergence_patience = 50000L,
   seed = %dL,
   init_state = "%s",
   info_mode = "%s",
-  %s
+  lambda_learning = FALSE,
+  info_lambda = %s,
   counterfactual_mode = "%s",
+  resume = TRUE,
+  checkpoint_compress = FALSE,
   plot_profit_ylim = NULL
-))', run_id, iterations, seed, init_state, info_mode, lambda_line, counterfactual_mode)
+))', run_id, iterations, seed, init_state, info_mode, info_lambda, counterfactual_mode)
   writeLines(txt, path, useBytes = TRUE)
 }
 
-# Fixed-lambda range tests, no counterfactual.
-# 2 information structures x 4 initial states x 6 lambda values = 48 configs.
-for (info_name in names(info_modes)) {
-  for (init_state in init_states) {
-    for (lam in lambda_grid) {
-      run_id <- sprintf("FIX_%s_%s_lam%d_nocf_seed001", info_name, init_state, lam)
-      write_config(file.path(config_dir, paste0(run_id, ".R")), run_id, info_modes[[info_name]], init_state, lam, FALSE, "none")
+for (init_state in init_states) {
+  for (cf_name in names(cf_modes)) {
+    run_id <- sprintf("BASE_%s_lam0_%s_seed001", init_state, cf_name)
+    write_config(
+      file.path(config_dir, paste0(run_id, ".R")), run_id, "none", init_state,
+      0, cf_modes[[cf_name]]
+    )
+    for (info_name in names(info_modes)) {
+      for (lam in positive_lambdas) {
+        run_id <- sprintf("FIX_%s_%s_lam%d_%s_seed001", info_name, init_state, lam, cf_name)
+        write_config(
+          file.path(config_dir, paste0(run_id, ".R")), run_id,
+          info_modes[[info_name]], init_state, lam, cf_modes[[cf_name]]
+        )
+      }
     }
   }
 }
 
-# Main info_lambda-learning tests, no counterfactual and counterfactual.
-# 2 information structures x 4 initial states x 2 counterfactual settings = 16 configs.
-for (info_name in names(info_modes)) {
-  for (init_state in init_states) {
-    run_id <- sprintf("LL_%s_%s_lam0-15000_nocf_seed001", info_name, init_state)
-    write_config(file.path(config_dir, paste0(run_id, ".R")), run_id, info_modes[[info_name]], init_state, 0, TRUE, "none")
-    run_id_cf <- sprintf("LL_%s_%s_lam0-15000_cf_seed001", info_name, init_state)
-    write_config(file.path(config_dir, paste0(run_id_cf, ".R")), run_id_cf, info_modes[[info_name]], init_state, 0, TRUE, "monotone_signaware")
-  }
-}
+files <- list.files(config_dir, pattern = "[.]R$", full.names = TRUE)
+if (length(files) != 66L) stop(sprintf("Expected 66 configs, generated %d.", length(files)))
+# Regenerate the five cloud task lists and the complete list.
+group_dir <- file.path(root, "configs", "groups")
+dir.create(group_dir, recursive = TRUE, showWarnings = FALSE)
+relative_files <- file.path("configs", "generated", basename(files))
+relative_files <- sort(relative_files)
+writeLines(relative_files, file.path(group_dir, "all_66.txt"))
 
-message(sprintf("Generated configs in %s", config_dir))
+select_group <- function(pattern, exclude = NULL) {
+  x <- relative_files[grepl(pattern, relative_files)]
+  if (!is.null(exclude)) x <- x[!grepl(exclude, x)]
+  sort(x)
+}
+writeLines(
+  select_group("empty_.*_nocf_"),
+  file.path(group_dir, "cloud_task_01_empty_nocf.txt")
+)
+writeLines(
+  select_group("empty_.*_cf_", exclude = "_nocf_"),
+  file.path(group_dir, "cloud_task_02_empty_cf.txt")
+)
+writeLines(
+  sort(c(
+    select_group("half_.*_nocf_"),
+    select_group("full_.*_nocf_")
+  )),
+  file.path(group_dir, "cloud_task_03_half_full_nocf.txt")
+)
+writeLines(
+  select_group("half_.*_cf_", exclude = "_nocf_"),
+  file.path(group_dir, "cloud_task_04_half_cf.txt")
+)
+writeLines(
+  select_group("full_.*_cf_", exclude = "_nocf_"),
+  file.path(group_dir, "cloud_task_05_full_cf.txt")
+)
+
+message(sprintf("Generated 66 configs and five cloud task lists in %s", root))
