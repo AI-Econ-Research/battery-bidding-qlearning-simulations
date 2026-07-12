@@ -1,0 +1,4 @@
+init_state,terminal_rule,delta,PPC,Cournot,Cartel,source
+empty,physical_cycle,1,29526.030442,112247.98,149664.0,GAMS physical-cycle benchmark
+half,physical_cycle,1,24698.832259,114122.76,152163.7,GAMS physical-cycle benchmark
+full,physical_cycle,1,-0.661138,35948.77,47931.7,GAMS physical-cycle benchmark

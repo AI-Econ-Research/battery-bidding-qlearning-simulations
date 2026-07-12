@@ -1,0 +1,505 @@
+--- /mnt/data/teacherpkg/qlearning_fast_final_clean_66_iter150w/R/fast_qlearning_core_revised.R	2026-07-11 17:11:07.000000000 +0000
++++ /mnt/data/qlearning_teacher_accelerated_minpatch_v10_66_iter150w/R/fast_qlearning_core_revised.R	2026-07-12 07:25:19.593000247 +0000
+@@ -7,8 +7,8 @@
+ # Submitted actions remain the previous-action signal even when inventory is
+ # boundary-clipped. Prices, profits, welfare, and price-state transitions use
+ # the clipped physical execution. Realized boundary penalties are protected
+-# from later profit counterfactuals, and hour 24 physically returns inventory
+-# to its start.
++# from later profit counterfactuals, hour 24 physically returns inventory to
++# its start, and the Bellman continuation after hour 24 is zero.
+ #
+ # The main implementation change is computational: counterfactual updates return
+ # only the Q-cell indices and new values that must be written, instead of copying
+@@ -24,7 +24,7 @@
+ 
+ options(scipen = 999)
+ 
+-TRANSITION_SEMANTICS_VERSION <- 6L
++TRANSITION_SEMANTICS_VERSION <- 10L
+ 
+ # Null-coalescing helper: use y only when x is NULL.
+ `%||%` <- function(x, y) if (is.null(x)) y else x
+@@ -289,6 +289,8 @@
+   welfare <- array(NA_real_, c(H, n_a, n_b, n_r))
+   price_index <- array(NA_integer_, c(H, n_a, n_b, n_r))
+   price_centers <- vector("list", H)
++  price_lower_labels <- vector("list", H)
++  price_upper_labels <- vector("list", H)
+ 
+   h_idx <- match(x$time, hours)
+   a_idx <- match(x$A1, a_labels)
+@@ -315,6 +317,23 @@
+     )
+     centers <- as.vector(km$centers)
+     price_centers[[h]] <- centers
++
++    # K-means labels are arbitrary. Keep the original labels used by Q, but
++    # precompute their numerical price ordering once. For an observed label k,
++    # lower/upper lists contain all labels whose centers are respectively no
++    # greater/no smaller than center[k].
++    ordered_labels <- order(centers)
++    label_rank <- integer(length(centers))
++    label_rank[ordered_labels] <- seq_along(ordered_labels)
++    price_lower_labels[[h]] <- lapply(
++      seq_along(centers),
++      function(k) as.integer(ordered_labels[seq_len(label_rank[[k]])])
++    )
++    price_upper_labels[[h]] <- lapply(
++      seq_along(centers),
++      function(k) as.integer(ordered_labels[seq.int(label_rank[[k]], length(centers))])
++    )
++
+     nearest <- vapply(prices_h, function(p) which.min(abs(centers - p)), integer(1L))
+     price_index[h, , , ] <- array(nearest, dim = c(n_a, n_b, n_r))
+   }
+@@ -325,7 +344,9 @@
+     action_counts = c(n_a, n_b, n_r), raw = x,
+     arrays = list(price = price, profit1 = profit1, profit2 = profit2,
+                   profitr = profitr, welfare = welfare,
+-                  price_index = price_index, price_centers = price_centers)
++                  price_index = price_index, price_centers = price_centers,
++                  price_lower_labels = price_lower_labels,
++                  price_upper_labels = price_upper_labels)
+   )
+ }
+ 
+@@ -342,8 +363,8 @@
+ make_q_array <- function(H, n_prev, n_price, n_levels, n_lambda, n_actions,
+                          init = "random", terminal_mode = "zero") {
+   # Q[h, previous_action, previous_price, current_level, lambda, action].
+-  # The legacy H+1 layer remains zero. After the hour-H action physically closes
+-  # inventory, continuation returns to the next day's hour-1 initial state.
++  # The H+1 layer is the zero terminal value. The hour-H action still
++  # physically closes inventory, but its Bellman continuation is zero.
+   dims <- c(H + 1L, n_prev, n_price, n_levels, n_lambda, n_actions)
+   if (identical(init, "zero")) {
+     q <- array(0, dim = dims)
+@@ -486,7 +507,8 @@
+   optimal <- eligible_actions[[which.max(score[eligible_actions])]]
+   selected <- optimal
+   if (is.null(explore_prob)) explore_prob <- exp(-specs[[agent_name]]$temp * iter)
+-  if (runif(1L) < explore_prob && length(eligible_actions) > 1L) {
++  if (explore_prob > 0 && runif(1L) < explore_prob &&
++      length(eligible_actions) > 1L) {
+     optimal_position <- match(optimal, eligible_actions)
+     selected_position <- sample_excluding(length(eligible_actions), optimal_position)
+     selected <- eligible_actions[[selected_position]]
+@@ -514,7 +536,8 @@
+   optimal_vec <- eligible_pairs[[which.max(score_vec[eligible_pairs])]]
+   selected_vec <- optimal_vec
+   if (is.null(explore_prob)) explore_prob <- exp(-specs[[agent_name]]$temp * iter)
+-  if (runif(1L) < explore_prob && length(eligible_pairs) > 1L) {
++  if (explore_prob > 0 && runif(1L) < explore_prob &&
++      length(eligible_pairs) > 1L) {
+     optimal_position <- match(optimal_vec, eligible_pairs)
+     selected_position <- sample_excluding(length(eligible_pairs), optimal_position)
+     selected_vec <- eligible_pairs[[selected_position]]
+@@ -560,15 +583,10 @@
+                                reset_price_idx, reset_level_idx,
+                                next_actions = NULL, reset_actions = NULL) {
+   # Within the day, the continuation state contains the submitted previous
+-  # action, including a penalized boundary violation. After hour H, it returns
+-  # to the next day's complete initial state.
++  # action, including a penalized boundary violation. Hour H is the terminal
++  # decision of a finite 24-hour episode, so V_{H+1}=0.
+   if (is.null(next_actions)) next_actions <- seq_len(dim(q_agent)[[6L]])
+-  if (is.null(reset_actions)) reset_actions <- seq_len(dim(q_agent)[[6L]])
+-  if (h == H) {
+-    return(max(q_agent[
+-      1L, reset_prev_action, reset_price_idx, reset_level_idx, , reset_actions
+-    ]))
+-  }
++  if (h == H) return(0)
+   max(q_agent[
+     h + 1L, next_prev_action, next_price_idx, next_level_idx,
+     lambda_idx, next_actions
+@@ -609,64 +627,69 @@
+                                    specs_i, alpha, delta, config, fracs,
+                                    H, reset_prev_action, reset_price_idx, reset_level_idx,
+                                    eligible_actions, terminal_action_map, reset_actions,
++                                   price_lower_labels, price_upper_labels,
+                                    penalty_tolerance = 1e-9) {
+-  # Counterfactual inference is evaluated around the physically executed market
+-  # outcome. The submitted chosen action remains the Q cell that receives a
+-  # realized boundary penalty and remains the public previous-action signal.
+-  # `reference_action` is the clipped executed action that generated the price.
++  # Minimal extension of the teacher's sparse linear-index CF update.
++  #
++  # The weak prior is only:
++  #   more supply -> weakly lower price.
++  # It does NOT re-clear the candidate action through actions.csv.
++  #
++  # A candidate therefore has:
++  #   * a current-price profit bound;
++  #   * an exact candidate next inventory and submitted previous action;
++  #   * an unknown candidate price state restricted to the lower-price or
++  #     upper-price labels precomputed once in build_market().
++  #
++  # For an upper Q bound, continuation uses the maximum Q over all compatible
++  # price labels and feasible next actions. For a lower Q bound, it uses the
++  # corresponding minimum. The compatible slice contains at most 12 price
++  # labels and 9 actions and is read in one vectorized linear-index operation.
+   #
+-  # Modes:
+-  #   none               -> no additional update.
+-  #   penalty_only       -> when the chosen submission violates a boundary,
+-  #                         propagate the penalty only to same-direction,
+-  #                         more-extreme infeasible actions.
+-  #   monotone_signaware -> if the submitted action is feasible, profit bounds
+-  #                         for feasible alternatives use the executed-action
+-  #                         price; if it violates, only boundary penalties are
+-  #                         inferred for that agent in this hour.
++  # No whole-Q envelope cache is created or maintained.
+   mode <- config$counterfactual_mode %||% "none"
+-  if (identical(mode, "none")) return(list(idx = numeric(0), value = numeric(0)))
++  if (identical(mode, "none")) {
++    return(list(idx = integer(0L), value = numeric(0L)))
++  }
+ 
+   candidates <- eligible_actions[eligible_actions != chosen_action]
+-  if (length(candidates) == 0L) return(list(idx = numeric(0), value = numeric(0)))
++  if (length(candidates) == 0L) {
++    return(list(idx = integer(0L), value = numeric(0L)))
++  }
+ 
+   chosen_frac <- fracs[[chosen_action]]
+   reference_frac <- fracs[[reference_action]]
+   cand_fracs <- fracs[candidates]
+   raw_levels <- current_level - cand_fracs
++
+   violations <- integer(length(candidates))
+   violations[raw_levels > specs_i$L] <- 1L
+   violations[raw_levels < 0] <- -1L
+ 
+-  idx_out <- numeric(0)
+-  value_out <- numeric(0)
++  idx_out <- integer(0L)
++  value_out <- numeric(0L)
+ 
+-  # Boundary knowledge is propagated only after a realized violating
+-  # submission. Feasible-price counterfactuals never overwrite a penalty cell.
++  # A realized violating submission identifies same-direction, more-extreme
++  # violations. These are boundary penalties, not profit counterfactuals.
+   if (chosen_violation != 0L) {
+     same_side_more_extreme <-
+       sign(cand_fracs) == sign(chosen_frac) &
+       abs(cand_fracs) >= abs(chosen_frac) &
+       violations == chosen_violation
++
+     if (any(same_side_more_extreme)) {
+       penalty_actions <- candidates[same_side_more_extreme]
+-      idx_out <- c(
+-        idx_out,
+-        q_index6(h, prev_action, old_price_idx, level_idx, lambda_idx,
+-                 penalty_actions, strides)
++      idx_out <- q_index6(
++        h, prev_action, old_price_idx, level_idx, lambda_idx,
++        penalty_actions, strides
+       )
+-      value_out <- c(value_out, rep(specs_i$penalty, length(penalty_actions)))
++      value_out <- rep(specs_i$penalty, length(penalty_actions))
+     }
+-  }
+ 
+-  # A violating agent learns only the realized boundary penalty and the
+-  # same-direction, more-extreme boundary implication. Its remaining actions
+-  # do not receive profit counterfactuals in this hour. Other nonviolating
+-  # agents are processed independently and may still use the executed-price
+-  # observation.
+-  if (chosen_violation != 0L) {
++    # The violating agent receives no profit-type CF in this hour.
+     return(list(idx = idx_out, value = value_out))
+   }
++
+   if (!identical(mode, "monotone_signaware")) {
+     return(list(idx = idx_out, value = value_out))
+   }
+@@ -681,8 +704,10 @@
+   next_levels <- raw_levels[feasible_pos]
+   next_level_idx <- pmax(
+     1L,
+-    pmin(level_count(specs_i$L, specs_i$step),
+-         as.integer(round(next_levels / specs_i$step)) + 1L)
++    pmin(
++      level_count(specs_i$L, specs_i$step),
++      as.integer(round(next_levels / specs_i$step)) + 1L
++    )
+   )
+ 
+   for (k in seq_along(feasible_actions)) {
+@@ -692,41 +717,69 @@
+     )
+     old <- q_agent[[current_idx]]
+ 
+-    # A state-action pair already established as physically infeasible is
+-    # locked at the configured penalty and cannot be raised by a later profit
+-    # counterfactual in another episode.
++    # Once a state-action cell has been established as physically infeasible,
++    # later profit CF cannot lift it.
+     if (is.finite(old) && old <= specs_i$penalty + penalty_tolerance) next
+ 
++    more_supply <- feasible_fracs[[k]] > reference_frac
++    positive_volume <- feasible_fracs[[k]] >= 0
++
++    # Sign-aware current-price profit bound.
++    upper_bound <- (more_supply && positive_volume) ||
++      (!more_supply && !positive_volume)
++
+     if (h == H) {
+-      future <- max(q_agent[
+-        1L, reset_prev_action, reset_price_idx, reset_level_idx, , reset_actions
+-      ])
++      # Finite 24-hour episode: V_{H+1}=0.
++      future_bound <- 0
+     } else {
+       future_actions <- terminal_actions_at(
+         terminal_action_map, h + 1L, next_level_idx[[k]]
+       )
++
++      compatible_prices <- if (more_supply) {
++        price_lower_labels[[next_price_idx]]
++      } else {
++        price_upper_labels[[next_price_idx]]
++      }
++
++      n_price_states <- length(compatible_prices)
++      n_future_actions <- length(future_actions)
++
++      # Cartesian product of compatible price labels and feasible next actions,
++      # generated as one linear-index vector. No per-price R loop and no cache.
+       future_idx <- q_index6(
+-        h + 1L, a2, next_price_idx, next_level_idx[[k]], lambda_idx,
+-        future_actions, strides
++        h + 1L,
++        a2,
++        rep(compatible_prices, each = n_future_actions),
++        next_level_idx[[k]],
++        lambda_idx,
++        rep.int(future_actions, times = n_price_states),
++        strides
+       )
+-      future <- max(q_agent[future_idx])
++      future_values <- q_agent[future_idx]
++
++      future_bound <- if (upper_bound) {
++        max(future_values)
++      } else {
++        min(future_values)
++      }
+     }
+ 
+-    cf_profit <- actual_price * feasible_fracs[[k]] * specs_i$W
+-    target <- cf_profit + delta * future
++    cf_profit_bound <- actual_price * feasible_fracs[[k]] * specs_i$W
++    target_bound <- cf_profit_bound + delta * future_bound
++
++    should_update <- (upper_bound && old > target_bound) ||
++      (!upper_bound && old < target_bound)
+ 
+-    # Sign-aware monotone bound around the physically executed supply level.
+-    more_supply <- feasible_fracs[[k]] > reference_frac
+-    positive_volume <- feasible_fracs[[k]] >= 0
+-    upper_bound <- (more_supply && positive_volume) ||
+-      (!more_supply && !positive_volume)
+-    should_update <- (upper_bound && old > target) ||
+-      (!upper_bound && old < target)
+     if (should_update) {
+       idx_out <- c(idx_out, current_idx)
+-      value_out <- c(value_out, (1 - alpha) * old + alpha * target)
++      value_out <- c(
++        value_out,
++        (1 - alpha) * old + alpha * target_bound
++      )
+     }
+   }
++
+   list(idx = idx_out, value = value_out)
+ }
+ 
+@@ -916,19 +969,37 @@
+ }
+ 
+ profit_ylim_from_benchmark <- function(config, benchmark_lines) {
+-  # State-specific profit window. Width is 400,000; upper bound is Cartel + 50,000.
+-  # This keeps Cartel close to the top while allowing different states to have shifted windows.
+-  if (!is.null(config$plot_profit_ylim) && length(config$plot_profit_ylim) == 2L &&
++  # Fixed state-specific windows agreed for the formal experiment. A config
++  # override remains available for diagnostics.
++  if (!is.null(config$plot_profit_ylim) &&
++      length(config$plot_profit_ylim) == 2L &&
+       all(is.finite(as.numeric(config$plot_profit_ylim)))) {
+     return(as.numeric(config$plot_profit_ylim))
+   }
+-  cartel <- suppressWarnings(as.numeric(benchmark_lines[["Cartel"]]))
+-  if (is.finite(cartel)) {
+-    upper <- ceiling((cartel + 50000) / 10000) * 10000
+-    lower <- upper - 400000
+-    return(c(lower, upper))
+-  }
+-  c(-200000, 200000)
++
++  switch(
++    config$init_state %||% "empty",
++    empty = c(-80000, 180000),
++    half = c(-80000, 180000),
++    full = c(-80000, 70000),
++    c(-80000, 180000)
++  )
++}
++
++live_profit_ylim <- function(config, benchmark_lines, summary) {
++  # Start from the formal window, but expand a live diagnostic plot if an
++  # abnormal path leaves that range so the problem remains visible.
++  base <- profit_ylim_from_benchmark(config, benchmark_lines)
++  observed <- c(
++    as.numeric(summary$total_profit),
++    as.numeric(benchmark_lines)
++  )
++  observed <- observed[is.finite(observed)]
++  if (length(observed) == 0L) return(base)
++
++  lower <- min(base[[1L]], floor((min(observed) - 10000) / 10000) * 10000)
++  upper <- max(base[[2L]], ceiling((max(observed) + 10000) / 10000) * 10000)
++  c(lower, upper)
+ }
+ 
+ plot_profit_path <- function(summary, file, title, ylim, benchmark_lines = NULL) {
+@@ -987,9 +1058,35 @@
+   grid()
+ }
+ 
++write_live_profit_output <- function(result_state) {
++  # Lightweight monitoring only: overwrite one CSV and one PNG every plot
++  # interval. No hourly-policy or milestone files are created here.
++  out <- result_state$out_dirs
++  config <- result_state$config
++  run_id <- config$run_id
++  summary <- result_state$summary
++  if (nrow(summary) == 0L) return(invisible(NULL))
++
++  write.csv(
++    summary,
++    file.path(out$base, "summary_live.csv"),
++    row.names = FALSE
++  )
++
++  benchmark_lines <- read_benchmark_lines(config)
++  plot_profit_path(
++    summary,
++    file.path(out$base, paste0(run_id, "_profit_path_live.png")),
++    paste0(run_id, " total profit (live)"),
++    ylim = live_profit_ylim(config, benchmark_lines, summary),
++    benchmark_lines = benchmark_lines
++  )
++  invisible(NULL)
++}
++
+ write_latest_outputs <- function(result_state, suffix = "latest") {
+-  # Keep cloud outputs lightweight. Tables may be refreshed at checkpoints, but
+-  # the only figure written by a formal run is the final total-profit path.
++  # Canonical milestone/final outputs. Live monitoring is handled separately
++  # by write_live_profit_output(), which overwrites one CSV and one figure.
+   out <- result_state$out_dirs
+   config <- result_state$config
+   run_id <- config$run_id
+@@ -1113,6 +1210,15 @@
+     file.path(out_dirs$checkpoints, "checkpoint_latest.rds.previous")
+   )
+   unlink(stale_checkpoint_helpers[file.exists(stale_checkpoint_helpers)])
++
++  live_files <- c(
++    file.path(out_dirs$base, "summary_live.csv"),
++    file.path(
++      out_dirs$base,
++      paste0(basename(out_dirs$base), "_profit_path_live.png")
++    )
++  )
++  unlink(live_files[file.exists(live_files)])
+   invisible(TRUE)
+ }
+ 
+@@ -1170,6 +1276,10 @@
+   log_file <- file.path(out_dirs$logs, "run_log.txt")
+   cat(sprintf("run_id=%s\nstart_time=%s\n", run_id, as.character(Sys.time())), file = log_file, append = FALSE)
+   cat(sprintf("config_file=%s\n", config$config_file %||% "NA"), file = log_file, append = TRUE)
++  cat(sprintf("transition_semantics_version=%s\n", TRANSITION_SEMANTICS_VERSION),
++      file = log_file, append = TRUE)
++  cat(sprintf("cf_engine=teacher_linear_index_no_global_cache\n"),
++      file = log_file, append = TRUE)
+   saveRDS(config, file.path(out_dirs$config, "config.rds"))
+   if (!is.null(config$config_file) && file.exists(config$config_file)) {
+     file.copy(
+@@ -1180,7 +1290,7 @@
+   }
+ 
+   compteur_lim <- as.integer(config$iterations %||% 10000L)
+-  summary_every <- as.integer(config$summary_every %||% 1000L)
++  summary_every <- as.integer(config$summary_every %||% 10000L)
+   check_every <- as.integer(config$check_every %||% summary_every)
+   save_every <- as.integer(config$save_every %||% summary_every)
+   plot_every <- as.integer(config$plot_every %||% summary_every)
+@@ -1189,13 +1299,8 @@
+   # 2) After the milestone, early stopping is allowed only if erreur remains below
+   #    convergence_tol for convergence_patience consecutive iterations.
+   early_stop <- parse_bool(config$early_stop %||% FALSE)
+-  if (isTRUE(all.equal(delta, 1)) && early_stop) {
+-    early_stop <- FALSE
+-    warning(
+-      "early_stop is disabled when delta = 1 because the cyclic Bellman operator is not a contraction.",
+-      call. = FALSE
+-    )
+-  }
++  # With V_{H+1}=0 this is a finite-horizon Bellman recursion. Delta=1 means
++  # no within-day discounting and does not create a cross-day value cycle.
+   convergence_tol <- as.numeric(config$convergence_tol %||% (config$tolerance %||% 0))
+   min_iterations_before_stop <- as.integer(config$min_iterations_before_stop %||% 1500000L)
+   convergence_patience <- as.integer(config$convergence_patience %||% 0L)
+@@ -1399,11 +1504,9 @@
+       for (nm in c("a", "b", "r")) {
+         # Step 4: standard Q update for the realized action.
+         if (h == market$H) {
+-          # The complete day-end continuation state is the next day's start.
+-          future <- max(q[[nm]][
+-            1L, day_start$prev_actions[[nm]], day_start$price_idx,
+-            day_start$level_idx[[nm]], , reset_actions[[nm]]
+-          ])
++          # Finite 24-hour episode: the closing action earns its current profit,
++          # but there is no Bellman continuation into the next training episode.
++          future <- 0
+         } else {
+           next_actions <- terminal_actions_at(
+             terminal_maps[[nm]], h + 1L, upd[[nm]]$index
+@@ -1435,7 +1538,9 @@
+           specs[[nm]], specs[[nm]]$alpha, delta, config, action_fracs[[nm]],
+           market$H, day_start$prev_actions[[nm]], day_start$price_idx,
+           day_start$level_idx[[nm]], eligible_by_agent[[nm]],
+-          terminal_maps[[nm]], reset_actions[[nm]]
++          terminal_maps[[nm]], reset_actions[[nm]],
++          market$arrays$price_lower_labels[[h]],
++          market$arrays$price_upper_labels[[h]]
+         )
+         if (length(cf$idx) > 0L) q[[nm]][cf$idx] <- cf$value
+       }
+@@ -1541,7 +1646,9 @@
+         if (!isTRUE(copied)) stop("Failed to copy milestone checkpoint.")
+         write_latest_outputs(state, suffix = suffix)
+       }
+-      if (iter %% plot_every == 0L || iter == compteur_lim) write_latest_outputs(state, suffix = "latest")
++      if (iter %% plot_every == 0L || iter == compteur_lim) {
++        write_live_profit_output(state)
++      }
+     }
+ 
+     if (early_stop && convergence_tol > 0 && iter >= min_iterations_before_stop &&
+@@ -1661,8 +1768,8 @@
+     checkpoint_compress = FALSE,
+     temp_a = 0.000005, temp_b = 0.000005, temp_r = 0.000005,
+     terminal_mode = "zero",
+-    iterations = 1500000L, summary_every = 1000L, check_every = 1000L,
+-    save_every = 10000L, plot_every = 100000L,
++    iterations = 1500000L, summary_every = 10000L, check_every = 10000L,
++    save_every = 10000L, plot_every = 10000L,
+     milestone_iterations = integer(0),
+     tolerance = 0,
+     early_stop = FALSE,

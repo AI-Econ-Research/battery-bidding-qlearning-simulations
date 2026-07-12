@@ -1,0 +1,22 @@
+请在每个 .gms 文件所在状态文件夹内逐一运行：
+
+1. empty/PPC_empty.gms
+2. empty/Cournot_empty.gms
+3. empty/Cartel_empty.gms
+4. half/PPC_half.gms
+5. half/Cournot_half.gms
+6. half/Cartel_half.gms
+7. full/PPC_full.gms
+8. full/Cournot_full.gms
+9. full/Cartel_full.gms
+
+每个文件读取同目录的 data.xlsx 和 data.txt。
+
+九个模型完成后，回到Q-learning代码包根目录运行：
+
+Rscript R/import_gams_benchmarks.R
+
+导入脚本仅在以下条件全部满足时生成正式基准线：
+- solvestat = 1；
+- modelstat = 1 或 2；
+- terminal_max_abs_gap <= 1e-6。
