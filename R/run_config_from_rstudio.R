@@ -3,7 +3,7 @@
 
 options(scipen = 999)
 
-CONFIG_FILE <- "configs/generated/FIX_level_empty_lam0_nocf_seed001.R"
+CONFIG_FILE <- "configs/generated/BASE_empty_lam0_nocf_seed001.R"
 
 find_project_root <- function() {
   wd <- normalizePath(getwd(), mustWork = TRUE)
@@ -20,8 +20,7 @@ find_project_root <- function() {
 }
 
 project_root <- find_project_root()
-cat("Project root:", project_root, "
-")
+cat("Project root:", project_root, "\n")
 config_file <- file.path(project_root, CONFIG_FILE)
 if (!file.exists(config_file)) stop(sprintf("Config file not found: %s", config_file))
 

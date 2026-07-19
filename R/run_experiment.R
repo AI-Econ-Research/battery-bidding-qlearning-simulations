@@ -1,5 +1,5 @@
 # Usage:
-#   Rscript R/run_experiment.R configs/generated/FIX_level_empty_lam0_nocf_seed001.R
+#   Rscript R/run_experiment.R configs/generated/BASE_empty_lam0_nocf_seed001.R
 # The config file must define an object named config.
 #
 # This is the command-line entry point for one formal run. It deliberately keeps
@@ -27,6 +27,37 @@ source(file.path(project_root, "R", "fast_qlearning_core_revised.R"))
 source(config_file)
 if (!exists("config")) stop("Config file must define object `config`.")
 config$config_file <- config_file
+completed_marker <- file.path(
+  config$output_root %||% file.path(project_root, "outputs"),
+  config$run_id,
+  "COMPLETED.ok"
+)
+if (file.exists(completed_marker)) {
+  marker_lines <- readLines(completed_marker, warn = FALSE)
+  marker_value <- function(key) {
+    prefix <- paste0(key, "=")
+    hit <- marker_lines[startsWith(marker_lines, prefix)]
+    if (length(hit) == 0L) return(NA_character_)
+    substring(hit[[1L]], nchar(prefix) + 1L)
+  }
+  marker_version <- suppressWarnings(as.integer(marker_value("transition_semantics_version")))
+  marker_iterations <- suppressWarnings(as.integer(marker_value("iterations_completed")))
+  marker_signature <- marker_value("model_signature_md5")
+  expected_signature <- model_signature_md5(config)
+  marker_valid <- identical(marker_version, as.integer(TRANSITION_SEMANTICS_VERSION)) &&
+    is.finite(marker_iterations) &&
+    marker_iterations >= as.integer(config$iterations) &&
+    identical(marker_signature, expected_signature)
+  if (isTRUE(marker_valid)) {
+    message(sprintf("SKIP_COMPLETED %s", config$run_id))
+    quit(save = "no", status = 0L)
+  }
+  message(sprintf(
+    "IGNORE_INCOMPATIBLE_COMPLETED %s: marker does not match current model/input/config.",
+    config$run_id
+  ))
+  unlink(completed_marker)
+}
 
 tryCatch({
   run_learning_fast(config)

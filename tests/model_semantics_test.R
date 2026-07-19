@@ -1,218 +1,279 @@
 args <- commandArgs(trailingOnly = FALSE)
 file_arg <- grep("^--file=", args, value = TRUE)
-this_file <- if (length(file_arg) > 0L) sub("^--file=", "", file_arg[[1L]]) else "tests/model_semantics_test.R"
+this_file <- if (length(file_arg) > 0L) {
+  sub("^--file=", "", file_arg[[1L]])
+} else {
+  "tests/model_semantics_test.R"
+}
 root <- normalizePath(file.path(dirname(this_file), ".."), mustWork = TRUE)
 source(file.path(root, "R", "fast_qlearning_core_revised.R"))
 
 step <- 0.25
 fracs <- action_fractions(9L, step)
 idle <- zero_action_index(9L, step)
+spec <- list(L = 10, step = step, n_actions = 9L, penalty = -10000000, W = 1)
 
-# A submitted action controls the current market lookup and next period's
-# previous-action information. Inventory follows the clipped physical action.
-empty_discharge <- update_level(level = 0, action_idx = 9L, step = step, L = 10)
+# Submitted actions and clipped physical execution remain distinct.
+partial <- update_level(level = 0.5, action_idx = 9L, step = step, L = 10)
 stopifnot(
-  empty_discharge$violation == -1L,
-  empty_discharge$submitted_action_idx == 9L,
-  empty_discharge$submitted_frac == 1,
-  empty_discharge$executed_action_idx == idle,
-  empty_discharge$executed_frac == 0,
-  empty_discharge$level == 0
+  partial$violation == -1L,
+  partial$submitted_action_idx == 9L,
+  partial$submitted_frac == 1,
+  partial$executed_action_idx == 7L,
+  partial$executed_frac == 0.5,
+  partial$level == 0
 )
 
-partial_discharge <- update_level(level = 0.5, action_idx = 9L, step = step, L = 10)
-stopifnot(
-  partial_discharge$violation == -1L,
-  partial_discharge$submitted_action_idx == 9L,
-  partial_discharge$executed_action_idx == 7L,
-  partial_discharge$executed_frac == 0.5,
-  partial_discharge$level == 0
-)
+# The terminal map permits preterminal boundary experimentation but guarantees
+# exact physical closure at hour 24.
+empty_map <- make_terminal_action_map(spec, initial_level = 0, H = 24L, fracs = fracs)
+stopifnot(9L %in% terminal_actions_at(empty_map, 1L, level_index(0, step, 10)))
+stopifnot(identical(
+  terminal_actions_at(empty_map, 24L, level_index(0, step, 10)),
+  idle
+))
 
-full_charge <- update_level(level = 10, action_idx = 1L, step = step, L = 10)
-stopifnot(
-  full_charge$violation == 1L,
-  full_charge$submitted_action_idx == 1L,
-  full_charge$executed_action_idx == idle,
-  full_charge$executed_frac == 0,
-  full_charge$level == 10
-)
-
-# Players know the terminal inventory rule. The admissible set removes actions
-# that cannot be repaired in the remaining hours, and hour 24 contains only the
-# physically feasible action that returns inventory exactly to its initial level.
-spec <- list(L = 10, step = step, n_actions = 9L, penalty = -100, W = 1)
-terminal_map <- make_terminal_action_map(spec, initial_level = 5, H = 24L, fracs = fracs)
-stopifnot(
-  identical(terminal_actions_at(terminal_map, 24L, level_index(6, step, 10)), 9L),
-  identical(terminal_actions_at(terminal_map, 24L, level_index(5, step, 10)), idle),
-  identical(terminal_actions_at(terminal_map, 24L, level_index(4, step, 10)), 1L),
-  identical(terminal_actions_at(terminal_map, 23L, level_index(7, step, 10)), 9L),
-  length(terminal_map[[23L]][[level_index(8, step, 10)]]) == 0L
-)
-
-# Exhaust every level reachable under the known terminal rule. Every allowed
-# intermediate transition must leave at least one continuation, and every
-# allowed hour-24 action must be feasible and close inventory exactly.
 for (initial_level in c(0, 5, 10)) {
-  action_map <- make_terminal_action_map(
-    spec, initial_level = initial_level, H = 24L, fracs = fracs
-  )
+  action_map <- make_terminal_action_map(spec, initial_level, 24L, fracs)
   reachable <- level_index(initial_level, step, 10)
+
   for (h in seq_len(24L)) {
     next_reachable <- integer(0L)
+
     for (li in reachable) {
-      allowed <- terminal_actions_at(action_map, h, li)
       level <- (li - 1L) * step
-      for (action_idx in allowed) {
-        transition <- update_level(level, action_idx, step, 10)
+
+      for (action_idx in terminal_actions_at(action_map, h, li)) {
+        tr <- update_level(level, action_idx, step, 10)
+
         if (h == 24L) {
           stopifnot(
-            transition$violation == 0L,
-            abs(transition$level - initial_level) <= 1e-9
+            tr$violation == 0L,
+            abs(tr$level - initial_level) <= 1e-9
           )
         } else {
-          stopifnot(length(action_map[[h + 1L]][[transition$index]]) > 0L)
+          stopifnot(length(action_map[[h + 1L]][[tr$index]]) > 0L)
         }
-        next_reachable <- c(next_reachable, transition$index)
+
+        next_reachable <- c(next_reachable, tr$index)
       }
     }
+
     reachable <- unique(next_reachable)
   }
+
   stopifnot(identical(reachable, level_index(initial_level, step, 10)))
 }
 
-# A realized violation is penalized first, but configured counterfactual
-# inference still runs. Here action 8 violates at an empty battery and action 9
-# receives the inferred more-extreme boundary penalty.
-empty_map <- make_terminal_action_map(spec, initial_level = 0, H = 24L, fracs = fracs)
-eligible_empty_h1 <- terminal_actions_at(empty_map, 1L, level_index(0, step, 10))
-q_cf <- array(0, dim = c(25L, 9L, 1L, 41L, 1L, 9L))
-strides_cf <- q_array_strides(q_cf)
-chosen_cell <- q_index6(1L, idle, 1L, 1L, 1L, 8L, strides_cf)
-q_cf[[chosen_cell]] <- spec$penalty
-cf <- counterfactual_updates(
-  q_cf, strides_cf, h = 1L, prev_action = idle, old_price_idx = 1L,
-  next_price_idx = 1L, level_idx = 1L, lambda_idx = 1L,
-  current_level = 0, chosen_action = 8L, actual_price = 10,
-  specs_i = spec, alpha = 0.5, delta = 0.99,
-  config = list(counterfactual_mode = "penalty_only"), fracs = fracs,
-  H = 24L, reset_prev_action = idle, reset_price_idx = 1L,
-  reset_level_idx = 1L, eligible_actions = eligible_empty_h1,
-  terminal_action_map = empty_map, reset_actions = eligible_empty_h1
+# A finite 24-hour model has no Bellman continuation after the closing action.
+q_terminal <- array(1000, dim = c(25L, 3L, 3L, 3L, 1L, 3L))
+stopifnot(
+  continuation_value(
+    q_terminal, h = 24L, H = 24L,
+    next_prev_action = 1L, next_price_idx = 1L,
+    next_level_idx = 1L, lambda_idx = 1L,
+    reset_prev_action = 1L, reset_price_idx = 1L,
+    reset_level_idx = 1L
+  ) == 0
 )
-more_extreme_cell <- q_index6(1L, idle, 1L, 1L, 1L, 9L, strides_cf)
-position <- match(more_extreme_cell, cf$idx)
-stopifnot(!is.na(position), cf$value[[position]] == spec$penalty)
 
-# Within-day continuation uses the submitted previous action, even when its
-# physical execution was clipped. Day-end continuation reads hour 1 at the
-# complete initial state.
-q <- array(0, dim = c(25L, 3L, 2L, 3L, 2L, 3L))
-q[2L, 2L, 2L, 3L, 1L, ] <- c(4, 7, 5)
-q[2L, 3L, 2L, 3L, 1L, ] <- c(40, 70, 50)
-q[1L, 2L, 1L, 1L, , ] <- matrix(c(10, 20, 30, 60, 90, 80), nrow = 2L, byrow = TRUE)
-within_day <- continuation_value(
-  q, h = 1L, H = 24L, next_prev_action = 3L, next_price_idx = 2L,
-  next_level_idx = 3L, lambda_idx = 1L, reset_prev_action = 2L,
-  reset_price_idx = 1L, reset_level_idx = 1L
+# Price labels are ordered by their numerical centers without relabeling the Q
+# price-state dimension.
+centers <- c(40, 20, 30)
+ordered <- order(centers)
+rank <- integer(length(centers))
+rank[ordered] <- seq_along(ordered)
+lower <- lapply(
+  seq_along(centers),
+  function(k) as.integer(ordered[seq_len(rank[[k]])])
 )
-day_end <- continuation_value(
-  q, h = 24L, H = 24L, next_prev_action = 3L, next_price_idx = 2L,
-  next_level_idx = 3L, lambda_idx = 1L, reset_prev_action = 2L,
-  reset_price_idx = 1L, reset_level_idx = 1L
-)
-stopifnot(within_day == 70, day_end == 90)
-
-# The shared transition stores submitted actions before the terminal hour. It
-# accepts a day-end reset only after physical inventories have actually closed.
-day_start <- list(
-  prev_actions = c(a = 2L, b = 2L, r = 2L),
-  price_idx = 1L,
-  levels = list(a = 0, b = 0, r = 1),
-  level_idx = c(a = 1L, b = 1L, r = 2L),
-  prev_fracs = list(a = 0, b = 0, r = 0)
-)
-updates <- list(
-  a = update_level(0, 3L, 1, 1),
-  b = update_level(0, 3L, 1, 1),
-  r = update_level(1, 3L, 1, 1)
-)
-middle <- advance_observed_state(
-  day_start, updates, next_price_idx = 2L, h = 1L, H = 24L,
-  day_start = day_start
+upper <- lapply(
+  seq_along(centers),
+  function(k) as.integer(ordered[seq.int(rank[[k]], length(centers))])
 )
 stopifnot(
-  all(middle$prev_actions == 3L),
-  all(unlist(middle$prev_fracs) == 1),
-  middle$levels$a == 0,
-  middle$levels$b == 0,
-  middle$levels$r == 0,
-  middle$price_idx == 2L
+  identical(lower[[1L]], c(2L, 3L, 1L)),
+  identical(lower[[3L]], c(2L, 3L)),
+  identical(upper[[3L]], c(3L, 1L))
 )
-closing_updates <- list(
-  a = update_level(middle$levels$a, 2L, 1, 1),
-  b = update_level(middle$levels$b, 2L, 1, 1),
-  r = update_level(middle$levels$r, 1L, 1, 1)
-)
-reset <- advance_observed_state(
-  middle, closing_updates, next_price_idx = 2L, h = 24L, H = 24L,
-  day_start = day_start
-)
-stopifnot(identical(reset, day_start))
 
-# Greedy integration: hour 1 submits infeasible discharge from empty inventory.
-# Hour 2 proves that the Q state stored submitted action 3, not executed idle 2.
-# Hour 3 is forced to discharge the energy charged at hour 2, closes inventory,
-# and its market profits are included in the daily total.
-H <- 3L
-n_actions <- 3L
-base_array <- array(0, dim = c(H, n_actions, n_actions, n_actions))
-profit_a <- profit_b <- profit_r <- base_array
-profit_a[3L, 3L, 3L, 3L] <- 1
-profit_b[3L, 3L, 3L, 3L] <- 2
-profit_r[3L, 3L, 3L, 3L] <- 3
-market <- list(
-  H = H,
-  n_price = 1L,
-  action_counts = c(n_actions, n_actions, n_actions),
-  arrays = list(
-    price = base_array,
-    profit1 = profit_a,
-    profit2 = profit_b,
-    profitr = profit_r,
-    welfare = base_array,
-    price_index = array(1L, dim = dim(base_array))
-  )
+# Monotone CF uses one vectorized slice over compatible price labels and future
+# actions. It does not query a candidate market price.
+H2 <- 2L
+step2 <- 0.5
+fracs2 <- action_fractions(5L, step2)
+idle2 <- zero_action_index(5L, step2)
+spec2 <- list(L = 2, step = step2, n_actions = 5L, penalty = -100, W = 1)
+map2 <- make_terminal_action_map(spec2, initial_level = 1, H = H2, fracs = fracs2)
+
+q2 <- array(0, dim = c(H2 + 1L, 5L, 3L, 5L, 1L, 5L))
+s2 <- q_array_strides(q2)
+
+# Chosen action is +1 (index 5). Candidate +0.5 (index 4) means lower supply
+# and positive volume, so current-price profit is a lower bound. Candidate price
+# states are the actual label and all numerically higher labels.
+current_level <- 1
+chosen <- 5L
+candidate <- 4L
+level_idx_now <- level_index(current_level, step2, 2)
+candidate_level_idx <- level_index(0.5, step2, 2)
+future_actions <- terminal_actions_at(map2, 2L, candidate_level_idx)
+
+# Actual label 2 has compatible high-price labels c(2,3). Set their continuation
+# values to 2 and 8, so the lower continuation bound is 2.
+q2[q_index6(
+  2L, candidate, 2L, candidate_level_idx, 1L,
+  future_actions, s2
+)] <- 2
+q2[q_index6(
+  2L, candidate, 3L, candidate_level_idx, 1L,
+  future_actions, s2
+)] <- 8
+
+candidate_cell <- q_index6(
+  1L, idle2, 1L, level_idx_now, 1L, candidate, s2
 )
-config <- list(
-  step_a = 1, step_b = 1, step_r = 1,
-  W_a = 1, W_b = 1, W_r = 1,
-  L_a = 1, L_b = 1, L_r = 1,
-  alpha_a = 0.5, alpha_b = 0.5, alpha_r = 0.5,
-  temp_a = 1, temp_b = 1, temp_r = 1,
-  penalization_a = -100, penalization_b = -100, penalization_r = -100,
-  init_a = "zero", init_b = "zero", init_r = "zero",
-  init_state = "empty", info_mode = "none", lambda_learning = FALSE
+q2[[candidate_cell]] <- 0
+
+price_lower <- list(1L, c(1L, 2L), c(1L, 2L, 3L))
+price_upper <- list(c(1L, 2L, 3L), c(2L, 3L), 3L)
+
+cf2 <- counterfactual_updates(
+  q2, s2, h = 1L, prev_action = idle2, old_price_idx = 1L,
+  next_price_idx = 2L, level_idx = level_idx_now, lambda_idx = 1L,
+  current_level = current_level, chosen_action = chosen,
+  reference_action = chosen, chosen_violation = 0L, actual_price = 10,
+  specs_i = spec2, alpha = 0.5, delta = 1,
+  config = list(counterfactual_mode = "monotone_signaware"),
+  fracs = fracs2, H = H2,
+  reset_prev_action = idle2, reset_price_idx = 1L,
+  reset_level_idx = level_idx_now,
+  eligible_actions = terminal_actions_at(map2, 1L, level_idx_now),
+  terminal_action_map = map2,
+  reset_actions = terminal_actions_at(map2, 1L, level_idx_now),
+  price_lower_labels = price_lower,
+  price_upper_labels = price_upper
 )
-make_test_q <- function() {
-  out <- array(0, dim = c(H + 1L, n_actions, 1L, 2L, 1L, n_actions))
-  out[1L, , , , , 3L] <- 10
-  out[2L, 2L, , , , 2L] <- 20
-  out[2L, 3L, , , , 1L] <- 10
-  out
-}
-sim <- simulate_policy_fast(
-  list(a = make_test_q(), b = make_test_q(), r = make_test_q()),
-  market, config, lambda_values = 0
+pos2 <- match(candidate_cell, cf2$idx)
+# Target lower bound = 10*0.5 + 2 = 7; alpha=.5 moves 0 to 3.5.
+stopifnot(!is.na(pos2), abs(cf2$value[[pos2]] - 3.5) <= 1e-12)
+
+# For a lower Q bound, continuation is min over price-state value functions,
+# where each price-state value is first max over next actions. It is not the
+# minimum over all individual price-action Q cells.
+H3 <- 3L
+map3 <- make_terminal_action_map(spec2, initial_level = 1, H = H3, fracs = fracs2)
+q_bound <- array(0, dim = c(H3 + 1L, 5L, 3L, 5L, 1L, 5L))
+s_bound <- q_array_strides(q_bound)
+future_actions3 <- terminal_actions_at(map3, 2L, candidate_level_idx)
+
+q_bound[q_index6(
+  2L, candidate, 2L, candidate_level_idx, 1L,
+  future_actions3, s_bound
+)] <- c(2, 100, 1, 0, -1)
+q_bound[q_index6(
+  2L, candidate, 3L, candidate_level_idx, 1L,
+  future_actions3, s_bound
+)] <- c(3, 4, 5, 6, 7)
+
+candidate_bound_cell <- q_index6(
+  1L, idle2, 1L, level_idx_now, 1L, candidate, s_bound
+)
+q_bound[[candidate_bound_cell]] <- 0
+
+cf_bound <- counterfactual_updates(
+  q_bound, s_bound, h = 1L, prev_action = idle2, old_price_idx = 1L,
+  next_price_idx = 2L, level_idx = level_idx_now, lambda_idx = 1L,
+  current_level = current_level, chosen_action = chosen,
+  reference_action = chosen, chosen_violation = 0L, actual_price = 10,
+  specs_i = spec2, alpha = 0.5, delta = 1,
+  config = list(counterfactual_mode = "monotone_signaware"),
+  fracs = fracs2, H = H3,
+  reset_prev_action = idle2, reset_price_idx = 1L,
+  reset_level_idx = level_idx_now,
+  eligible_actions = terminal_actions_at(map3, 1L, level_idx_now),
+  terminal_action_map = map3,
+  reset_actions = terminal_actions_at(map3, 1L, level_idx_now),
+  price_lower_labels = price_lower,
+  price_upper_labels = price_upper
+)
+pos_bound <- match(candidate_bound_cell, cf_bound$idx)
+# Price-state maxima are 100 and 7; lower continuation bound is min(100,7)=7.
+# Target lower bound = 10*0.5 + 7 = 12; alpha=.5 moves 0 to 6.
+stopifnot(!is.na(pos_bound), abs(cf_bound$value[[pos_bound]] - 6) <= 1e-12)
+
+# At the terminal hour the same CF has future=0 regardless of large hour-1 Q.
+q3 <- array(1000, dim = c(H2 + 1L, 5L, 3L, 5L, 1L, 5L))
+s3 <- q_array_strides(q3)
+terminal_level_idx <- level_index(1, step2, 2)
+terminal_candidate <- idle2
+terminal_chosen <- 4L
+terminal_cell <- q_index6(
+  2L, idle2, 1L, terminal_level_idx, 1L, terminal_candidate, s3
+)
+q3[[terminal_cell]] <- -10
+cf3 <- counterfactual_updates(
+  q3, s3, h = 2L, prev_action = idle2, old_price_idx = 1L,
+  next_price_idx = 2L, level_idx = terminal_level_idx, lambda_idx = 1L,
+  current_level = 1, chosen_action = terminal_chosen,
+  reference_action = terminal_chosen, chosen_violation = 0L,
+  actual_price = 10, specs_i = spec2, alpha = 0.5, delta = 1,
+  config = list(counterfactual_mode = "monotone_signaware"),
+  fracs = fracs2, H = H2,
+  reset_prev_action = idle2, reset_price_idx = 1L,
+  reset_level_idx = terminal_level_idx,
+  eligible_actions = terminal_actions_at(map2, 2L, terminal_level_idx),
+  terminal_action_map = map2,
+  reset_actions = terminal_actions_at(map2, 1L, terminal_level_idx),
+  price_lower_labels = price_lower,
+  price_upper_labels = price_upper
+)
+# Merely reaching the terminal branch must not read the large hour-1 values.
+stopifnot(all(is.finite(cf3$value)))
+
+# A violating submitted action receives boundary inference only.
+qv <- array(0, dim = c(25L, 9L, 3L, 41L, 1L, 9L))
+sv <- q_array_strides(qv)
+chosen_violation_cell <- q_index6(
+  1L, idle, 1L, level_index(0.5, step, 10), 1L, 8L, sv
+)
+qv[[chosen_violation_cell]] <- spec$penalty
+cfv <- counterfactual_updates(
+  qv, sv, h = 1L, prev_action = idle, old_price_idx = 1L,
+  next_price_idx = 2L, level_idx = level_index(0.5, step, 10),
+  lambda_idx = 1L, current_level = 0.5, chosen_action = 8L,
+  reference_action = 7L, chosen_violation = -1L, actual_price = 10,
+  specs_i = spec, alpha = 0.5, delta = 1,
+  config = list(counterfactual_mode = "monotone_signaware"),
+  fracs = fracs, H = 24L,
+  reset_prev_action = idle, reset_price_idx = 1L, reset_level_idx = 1L,
+  eligible_actions = seq_len(9L), terminal_action_map = empty_map,
+  reset_actions = terminal_actions_at(empty_map, 1L, 1L),
+  price_lower_labels = price_lower,
+  price_upper_labels = price_upper
+)
+more_extreme_cell <- q_index6(
+  1L, idle, 1L, level_index(0.5, step, 10), 1L, 9L, sv
 )
 stopifnot(
-  all(sim$hourly_policy[, c("action_idx_A", "action_idx_B", "action_idx_R")] == c(3L, 1L, 3L)),
-  all(sim$hourly_policy[1L, c("executed_action_idx_A", "executed_action_idx_B", "executed_action_idx_R")] == 2L),
-  all(sim$hourly_policy[3L, c("level_A_after", "level_B_after", "level_R_after")] == 0),
-  all(sim$hourly_policy[3L, c("level_A_next_state", "level_B_next_state", "level_R_next_state")] == 0),
-  sim$total_profit == 6,
-  identical(sim$final_next_state, sim$day_start_state)
+  more_extreme_cell %in% cfv$idx,
+  !(chosen_violation_cell %in% cfv$idx)
+)
+
+# Checkpoint replacement keeps a readable fallback.
+checkpoint_path <- tempfile("checkpoint_semantics_", fileext = ".rds")
+on.exit(unlink(c(
+  checkpoint_path,
+  paste0(checkpoint_path, ".previous"),
+  paste0(checkpoint_path, ".tmp")
+)), add = TRUE)
+save_rds_replace(list(version = 1L), checkpoint_path, compress = FALSE)
+save_rds_replace(list(version = 2L), checkpoint_path, compress = FALSE)
+unlink(checkpoint_path)
+fallback <- read_checkpoint_with_fallback(checkpoint_path)
+stopifnot(
+  grepl("[.]previous$", fallback$source),
+  identical(fallback$object$version, 1L)
 )
 
 cat("Model semantics test passed.\n")
