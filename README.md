@@ -113,6 +113,7 @@ tests/model_semantics_test.R boundary and terminal-cycle assertions
 tests/smoke_test.R         end-to-end synthetic assertions
 docs/MODEL_AND_CODE.md     model-to-code map and experiment design
 docs/RESEARCH_WORKFLOW.md  issue-to-run research workflow
+docs/REVIEW_ACTION_PLAN_7_17.md  manuscript-review action routing
 environment.yml            pinned cross-platform R environment
 Makefile                   unified setup, validation, and test commands
 ```
